@@ -8,3 +8,6 @@ exynos-usbdl/
 iosroot_work/
 iosroot/
 .DS_Store
+backup/
+recovery/
+tools/*.ipsw

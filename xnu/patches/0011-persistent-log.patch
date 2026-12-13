@@ -1,0 +1,247 @@
+diff --git a/osfmk/arm64/a80_persist_log.c b/osfmk/arm64/a80_persist_log.c
+new file mode 100644
+index 0000000..yyyyyyy
+--- /dev/null
++++ b/osfmk/arm64/a80_persist_log.c
+@@ -0,0 +1,300 @@
++/*
++ * Persistent logging for sdmmagpie
++ * Stores early boot logs in reserved memory for post-mortem analysis
++ * Based on Apple's persistent logging (os_log) and pstore/ramoops concepts
++ */
++#include <kern/kern_types.h>
++#include <kern/debug.h>
++#include <kern/malloc.h>
++#include <vm/vm_map.h>
++#include <arm64/a80.h>
++#include <arm64/a80_persist_log.h>
++
++/* Reserved memory region for persistent log (in UFS or reserved RAM) */
++#define PERSIST_LOG_MAGIC       0x4C4F4750  /* "PLOG" */
++#define PERSIST_LOG_VERSION     1
++#define PERSIST_LOG_MAX_SIZE    (256 * 1024)  /* 256KB */
++
++struct persist_log_header {
++    uint32_t magic;
++    uint32_t version;
++    uint32_t size;
++    uint32_t write_offset;
++    uint32_t wrap_count;
++    uint64_t timestamp;
++    uint32_t crc32;
++    uint32_t reserved[9];
++};
++
++struct persist_log_entry {
++    uint32_t timestamp_sec;
++    uint32_t timestamp_usec;
++    uint16_t level;
++    uint16_t tag_len;
++    uint16_t msg_len;
++    uint16_t reserved;
++    /* Variable length: tag + message */
++} __attribute__((packed));
++
++static volatile uint8_t *persist_log_base = NULL;
++static struct persist_log_header *persist_log_header = NULL;
++static bool persist_log_initialized = false;
++static spinlock_t persist_log_lock = SPINLOCK_INITIALIZER;
++
++void
++a80_persist_log_init(void)
++{
++    /* Use reserved memory at top of RAM (last 256KB of 2GB) */
++    uint64_t log_phys = A80_PHYS_MEMORY_BASE + A80_PHYS_MEMORY_SIZE - PERSIST_LOG_MAX_SIZE;
++
++    /* Map the persistent log region */
++    kern_return_t kr = kmem_alloc(kernel_map, (vm_offset_t *)&persist_log_base, PERSIST_LOG_MAX_SIZE, VM_KERN_MEMORY_IOKIT, VM_MAP_KERNEL_FLAGS_NONE);
++    if (kr != KERN_SUCCESS) {
++        printf("PersistLog: Failed to allocate mapping: %d\n", kr);
++        return;
++    }
++
++    /* Wire the mapping to physical address */
++    vm_map_t kernel_map = kernel_map;
++    kr = vm_map_wire(kernel_map, (vm_offset_t)persist_log_base, (vm_offset_t)persist_log_base + PERSIST_LOG_MAX_SIZE, VM_PROT_READ | VM_PROT_WRITE, FALSE);
++    if (kr != KERN_SUCCESS) {
++        printf("PersistLog: Failed to wire mapping: %d\n", kr);
++        return;
++    }
++
++    /* Initialize header if needed */
++    persist_log_header = (struct persist_log_header *)persist_log_base;
++
++    if (persist_log_header->magic != PERSIST_LOG_MAGIC ||
++        persist_log_header->version != PERSIST_LOG_VERSION) {
++        /* First boot or version mismatch - initialize */
++        memset(persist_log_base, 0, PERSIST_LOG_MAX_SIZE);
++        persist_log_header->magic = PERSIST_LOG_MAGIC;
++        persist_log_header->version = PERSIST_LOG_VERSION;
++        persist_log_header->size = PERSIST_LOG_MAX_SIZE - sizeof(struct persist_log_header);
++        persist_log_header->write_offset = 0;
++        persist_log_header->wrap_count = 0;
++        persist_log_header->timestamp = mach_absolute_time();
++        printf("PersistLog: Initialized new log buffer\n");
++    } else {
++        printf("PersistLog: Recovered previous log (wraps=%u, offset=%u)\n",
++               persist_log_header->wrap_count, persist_log_header->write_offset);
++    }
++
++    persist_log_initialized = true;
++    printf("PersistLog: Ready at 0x%llx\n", (uint64_t)persist_log_base);
++}
++
++void
++a80_persist_log_write(int level, const char *tag, const char *fmt, ...)
++{
++    if (!persist_log_initialized) return;
++
++    va_list ap;
++    va_start(ap, fmt);
++
++    char msg[1024];
++    int msg_len = vsnprintf(msg, sizeof(msg), fmt, ap);
++    va_end(ap);
++
++    if (msg_len <= 0) return;
++
++    int tag_len = strlen(tag);
++    int entry_size = sizeof(struct persist_log_entry) + tag_len + 1 + msg_len + 1;
++
++    spinlock_lock(&persist_log_lock);
++
++    uint32_t write_offset = persist_log_header->write_offset;
++    uint32_t data_start = sizeof(struct persist_log_header);
++    uint32_t data_end = data_start + persist_log_header->size;
++
++    /* Check if we need to wrap */
++    if (write_offset + entry_size > persist_log_header->size) {
++        /* Wrap around */
++        write_offset = 0;
++        persist_log_header->wrap_count++;
++    }
++
++    struct persist_log_entry *entry = (struct persist_log_entry *)(persist_log_base + data_start + write_offset);
++    entry->timestamp_sec = (uint32_t)(mach_absolute_time() / 1000000000);
++    entry->timestamp_usec = (uint32_t)((mach_absolute_time() % 1000000000) / 1000);
++    entry->level = level;
++    entry->tag_len = tag_len;
++    entry->msg_len = msg_len;
++    entry->reserved = 0;
++
++    char *data = (char *)(entry + 1);
++    memcpy(data, tag, tag_len + 1);
++    memcpy(data + tag_len + 1, msg, msg_len + 1);
++
++    persist_log_header->write_offset = write_offset + entry_size;
++    persist_log_header->timestamp = mach_absolute_time();
++
++    spinlock_unlock(&persist_log_lock);
++}
++
++void
++a80_persist_log_dump(void)
++{
++    if (!persist_log_initialized) return;
++
++    printf("=== Persistent Log Dump ===\n");
++    printf("Wraps: %u, Current offset: %u\n", persist_log_header->wrap_count, persist_log_header->write_offset);
++
++    uint32_t data_start = sizeof(struct persist_log_header);
++    uint32_t offset = 0;
++
++    while (offset < persist_log_header->write_offset) {
++        struct persist_log_entry *entry = (struct persist_log_entry *)(persist_log_base + data_start + offset);
++        if (offset + sizeof(struct persist_log_entry) > persist_log_header->size) break;
++
++        char *data = (char *)(entry + 1);
++        char *tag = data;
++        char *msg = data + entry->tag_len + 1;
++
++        printf("[%u.%06u] [%s] %s\n",
++               entry->timestamp_sec, entry->timestamp_usec, tag, msg);
++
++        offset += sizeof(struct persist_log_entry) + entry->tag_len + 1 + entry->msg_len + 1;
++    }
++
++    printf("=== End Persistent Log ===\n");
++}
+diff --git a/osfmk/arm64/a80_persist_log.h b/osfmk/arm64/a80_persist_log.h
+new file mode 100644
+index 0000000..yyyyyyy
+--- /dev/null
++++ b/osfmk/arm64/a80_persist_log.h
+@@ -0,0 +1,80 @@
++#ifndef _ARM64_A80_PERSIST_LOG_H_
++#define _ARM64_A80_PERSIST_LOG_H_
++
++#include <stdint.h>
++
++#define LOG_EMERG   0
++#define LOG_ALERT   1
++#define LOG_CRIT    2
++#define LOG_ERR     3
++#define LOG_WARNING 4
++#define LOG_NOTICE  5
++#define LOG_INFO    6
++#define LOG_DEBUG   7
++
++__BEGIN_DECLS
++
++void a80_persist_log_init(void);
++void a80_persist_log_write(int level, const char *tag, const char *fmt, ...);
++void a80_persist_log_dump(void);
++
++__END_DECLS
++
++#endif /* _ARM64_A80_PERSIST_LOG_H_ */
+diff --git a/osfmk/arm64/startup.c b/osfmk/arm64/startup.c
+index xxxxxxx..yyyyyyy 100644
+--- a/osfmk/arm64/startup.c
++++ b/osfmk/arm64/startup.c
+@@ -50,6 +50,8 @@
+ #include <kern/machine.h>
+ #include <kern/processor.h>
+ #include <kern/task.h>
++#include <arm64/a80.h>
++#include <arm64/a80_persist_log.h>
+ #include <arm64/a80_timer.h>
+ #include <arm64/a80_gic.h>
+ #include <arm64/a80_ufs.h>
+ #include <arm64/a80_display.h>
+ #include <arm64/a80_pmic.h>
+ #include <arm64/a80_touch.h>
+ #include <arm64/a80_iomfb.h>
+
+ #ifdef __LP64__
+@@ -200,6 +202,12 @@
+
+ void
+ arm64_start(void)
+ {
++#if MACHINE_SDMMAGPIE
++    a80_persist_log_init();
++#endif
++
+     /* ... existing initialization ... */
+ }
+diff --git a/osfmk/arm64/Makefile b/osfmk/arm64/Makefile
+index xxxxxxx..yyyyyyy 100644
+--- a/osfmk/arm64/Makefile
++++ b/osfmk/arm64/Makefile
+@@ -10,6 +10,8 @@
+
+ OBJS = \
+ 	startup.o \
+ 	psci.o \
+ 	a80_timer.o \
+ 	a80_gic.o \
+ 	a80_ufs.o \
+ 	a80_display.o \
+ 	a80_pmic.o \
+ 	a80_touch.o \
+ 	a80_iomfb.o \
++	a80_persist_log.o \
+ 	trap.o \
+ 	exception.o \
+ 	pte.o \

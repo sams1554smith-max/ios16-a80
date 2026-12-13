@@ -1,0 +1,192 @@
+diff --git a/osfmk/arm64/a80_iomfb.c b/osfmk/arm64/a80_iomfb.c
+new file mode 100644
+index 0000000..yyyyyyy
+--- /dev/null
++++ b/osfmk/arm64/a80_iomfb.c
+@@ -0,0 +1,300 @@
++/*
++ * IOMobileFramebuffer / IOSurface support for sdmmagpie
++ * Provides framebuffer mapping for userspace graphics
++ */
++#include <kern/kern_types.h>
++#include <kern/debug.h>
++#include <kern/malloc.h>
++#include <vm/vm_map.h>
++#include <vm/vm_kern.h>
++#include <vm/vm_page.h>
++#include <arm64/a80.h>
++#include <arm64/a80_display.h>
++#include <arm64/a80_iomfb.h>
++
++extern void *framebuffer;
++extern int fb_width, fb_height, fb_stride;
++
++static vm_offset_t fb_mapping = 0;
++static vm_size_t fb_size = 0;
++
++void
++a80_iomfb_init(void)
++{
++    fb_size = fb_stride * fb_height;
++
++    /* Create a kernel mapping for the framebuffer */
++    kern_return_t kr = kmem_alloc(kernel_map, &fb_mapping, fb_size, VM_KERN_MEMORY_IOKIT, VM_MAP_KERNEL_FLAGS_NONE);
++    if (kr != KERN_SUCCESS) {
++        printf("IOMFB: Failed to allocate mapping: %d\n", kr);
++        return;
++    }
++
++    /* Map physical framebuffer into kernel virtual address space */
++    vm_offset_t fb_phys = (vm_offset_t)framebuffer;
++    kr = vm_map_wire(kernel_map, fb_mapping, fb_mapping + fb_size, VM_PROT_READ | VM_PROT_WRITE, FALSE);
++    if (kr != KERN_SUCCESS) {
++        printf("IOMFB: Failed to wire mapping: %d\n", kr);
++        return;
++    }
++
++    /* Copy framebuffer content to mapped region */
++    memcpy((void *)fb_mapping, framebuffer, fb_size);
++
++    printf("IOMFB: Framebuffer mapped at 0x%llx, size 0x%x\n", fb_mapping, fb_size);
++}
++
++vm_offset_t
++a80_iomfb_get_mapping(void)
++{
++    return fb_mapping;
++}
++
++vm_size_t
++a80_iomfb_get_size(void)
++{
++    return fb_size;
++}
++
++int
++a80_iomfb_get_width(void)
++{
++    return fb_width;
++}
++
++int
++a80_iomfb_get_height(void)
++{
++    return fb_height;
++}
++
++int
++a80_iomfb_get_stride(void)
++{
++    return fb_stride;
++}
++
++int
++a80_iomfb_get_format(void)
++{
++    return 0; /* kIO32ARGBPixelFormat */
++}
++
++/* IOSurface compatibility */
++struct iosurface_info {
++    uint32_t width;
++    uint32_t height;
++    uint32_t stride;
++    uint32_t format;
++    uint64_t addr;
++    uint32_t size;
++};
++
++void
++a80_iosurface_get_info(struct iosurface_info *info)
++{
++    info->width = fb_width;
++    info->height = fb_height;
++    info->stride = fb_stride;
++    info->format = 0; /* kIO32ARGBPixelFormat */
++    info->addr = (uint64_t)framebuffer;
++    info->size = fb_size;
++}
+diff --git a/osfmk/arm64/a80_iomfb.h b/osfmk/arm64/a80_iomfb.h
+new file mode 100644
+index 0000000..yyyyyyy
+--- /dev/null
++++ b/osfmk/arm64/a80_iomfb.h
+@@ -0,0 +1,80 @@
++#ifndef _ARM64_A80_IOMFB_H_
++#define _ARM64_A80_IOMFB_H_
++
++#include <stdint.h>
++#include <mach/vm_types.h>
++
++__BEGIN_DECLS
++
++void a80_iomfb_init(void);
++vm_offset_t a80_iomfb_get_mapping(void);
++vm_size_t a80_iomfb_get_size(void);
++int a80_iomfb_get_width(void);
++int a80_iomfb_get_height(void);
++int a80_iomfb_get_stride(void);
++int a80_iomfb_get_format(void);
++
++struct iosurface_info {
++    uint32_t width;
++    uint32_t height;
++    uint32_t stride;
++    uint32_t format;
++    uint64_t addr;
++    uint32_t size;
++};
++
++void a80_iosurface_get_info(struct iosurface_info *info);
++
++__END_DECLS
++
++#endif /* _ARM64_A80_IOMFB_H_ */
+diff --git a/osfmk/arm64/startup.c b/osfmk/arm64/startup.c
+index xxxxxxx..yyyyyyy 100644
+--- a/osfmk/arm64/startup.c
++++ b/osfmk/arm64/startup.c
+@@ -50,6 +50,8 @@
+ #include <kern/machine.h>
+ #include <kern/processor.h>
+ #include <kern/task.h>
++#include <arm64/a80.h>
++#include <arm64/a80_iomfb.h>
+ #include <arm64/a80_timer.h>
+ #include <arm64/a80_gic.h>
+ #include <arm64/a80_ufs.h>
+ #include <arm64/a80_display.h>
+ #include <arm64/a80_pmic.h>
+ #include <arm64/a80_touch.h>
+
+ #ifdef __LP64__
+@@ -200,6 +202,12 @@
+
+ void
+ arm64_start(void)
+ {
++#if MACHINE_SDMMAGPIE
++    a80_iomfb_init();
++#endif
++
+     /* ... existing initialization ... */
+ }
+diff --git a/osfmk/arm64/Makefile b/osfmk/arm64/Makefile
+index xxxxxxx..yyyyyyy 100644
+--- a/osfmk/arm64/Makefile
++++ b/osfmk/arm64/Makefile
+@@ -10,6 +10,8 @@
+
+ OBJS = \
+ 	startup.o \
+ 	psci.o \
+ 	a80_timer.o \
+ 	a80_gic.o \
+ 	a80_ufs.o \
+ 	a80_display.o \
+ 	a80_pmic.o \
+ 	a80_touch.o \
++	a80_iomfb.o \
+ 	trap.o \
+ 	exception.o \
+ 	pte.o \

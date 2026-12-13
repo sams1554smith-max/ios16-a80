@@ -1,0 +1,382 @@
+diff --git a/osfmk/arm64/a80_ufs.c b/osfmk/arm64/a80_ufs.c
+new file mode 100644
+index 0000000..yyyyyyy
+--- /dev/null
++++ b/osfmk/arm64/a80_ufs.c
+@@ -0,0 +1,600 @@
++/*
++ * UFS driver for Qualcomm sdmmagpie (Galaxy A80)
++ * qcom,ufshc at 0x1D84000 with ICE at 0x1D90000
++ * Based on Linux UFSHCD driver and QCOM vendor driver
++ */
++#include <kern/kern_types.h>
++#include <kern/debug.h>
++#include <kern/malloc.h>
++#include <kern/locks.h>
++#include <vm/vm_map.h>
++#include <arm64/a80.h>
++#include <arm64/a80_ufs.h>
++
++/* UFS HCI register offsets (from UFS 2.1 spec) */
++#define UFS_REG_CONTROLLER_CAP    0x000
++#define UFS_REG_VER               0x004
++#define UFS_REG_HBA_CAP           0x008
++#define UFS_REG_IS                0x020
++#define UFS_REG_IE                0x024
++#define UFS_REG_HCS               0x030
++#define UFS_REG_HCE               0x034
++#define UFS_REG_UTP_TASK_REQ_DOORBELL 0x040
++#define UFS_REG_UTP_TASK_REQ_LIST_BASE  0x048
++#define UFS_REG_UTP_TASK_REQ_LIST_BASE_HI 0x04C
++#define UFS_REG_UTP_RSP_LIST_BASE  0x050
++#define UFS_REG_UTP_RSP_LIST_BASE_HI 0x054
++#define UFS_REG_UTMRLBA           0x058
++#define UFS_REG_UTMRLBA_HI        0x05C
++#define UFS_REG_UTMRLD_BASE       0x060
++#define UFS_REG_UTMRLD_BASE_HI    0x064
++#define UFS_REG_UIC_CMD           0x070
++#define UFS_REG_UIC_CMD_ARG1      0x074
++#define UFS_REG_UIC_CMD_ARG2      0x078
++#define UFS_REG_UIC_CMD_ARG3      0x07C
++#define UFS_REG_UIC_RSP           0x080
++#define UFS_REG_UIC_RSP_ARG1      0x084
++#define UFS_REG_UIC_RSP_ARG2      0x088
++#define UFS_REG_UIC_RSP_ARG3      0x08C
++
++/* QCOM UFS ICE registers */
++#define UFS_ICE_REG_BASE          0x0000
++#define UFS_ICE_REG_CTRL          0x0000
++#define UFS_ICE_REG_STATUS        0x0004
++#define UFS_ICE_REG_IRQ_EN        0x0008
++#define UFS_ICE_REG_IRQ_STATUS    0x000C
++#define UFS_ICE_REG_CLK_CTRL      0x0010
++#define UFS_ICE_REG_PHY_CTRL      0x0020
++#define UFS_ICE_REG_PHY_STATUS    0x0024
++#define UFS_ICE_REG_MPHY_CTRL     0x0030
++
++/* UFS HCI bits */
++#define UFS_HBA_CAP_64BIT         (1 << 0)
++#define UFS_HBA_CAP_SCSI          (1 << 1)
++#define UFS_HBA_CAP_UIC           (1 << 2)
++
++#define UFS_HCS_DP_OP             (1 << 0)
++#define UFS_HCS_UIC_OP            (1 << 1)
++
++#define UFS_HCE_DP_OP             (1 << 0)
++#define UFS_HCE_UIC_OP            (1 << 1)
++
++#define UFS_IS_UCCS               (1 << 0)
++#define UFS_IS_UE                 (1 << 1)
++#define UFS_IS_DL_CRC             (1 << 2)
++#define UFS_IS_UL_CRC             (1 << 3)
++#define UFS_IS_FATAL              (1 << 4)
++#define UFS_IS_UL_HARD            (1 << 5)
++#define UFS_IS_DL_HARD            (1 << 6)
++#define UFS_IS_UTRD               (1 << 7)
++#define UFS_IS_UTMRD              (1 << 8)
++#define UFS_IS_UTPRD              (1 << 9)
++#define UFS_IS_UIC_CMD_COMP       (1 << 10)
++#define UFS_IS_UIC_DL_ERR         (1 << 11)
++#define UFS_IS_UIC_UL_ERR         (1 << 12)
++#define UFS_IS_SYS_BUS_FATAL      (1 << 13)
++#define UFS_IS_LINK_STARTUP       (1 << 14)
++#define UFS_IS_HIBERNATE_ENTER    (1 << 15)
++#define UFS_IS_HIBERNATE_EXIT     (1 << 16)
++
++/* UTP Transfer Request Descriptor */
++struct utp_trd {
++    uint8_t  header[4];      /* Command type, flags, LUN, task tag */
++    uint8_t  resp_upiu[48];  /* Response UPIU */
++    uint8_t  cmd_upiu[48];   /* Command UPIU */
++    uint8_t  prdt[16];       /* Physical Region Descriptor Table */
++} __attribute__((packed, aligned(128)));
++
++/* UTP Transfer Response Descriptor */
++struct utp_tsrd {
++    uint8_t  header[4];
++    uint8_t  resp_upiu[48];
++    uint8_t  sense_data[32];
++} __attribute__((packed, aligned(128)));
++
++/* UTP Task Management Request Descriptor */
++struct utp_tmrd {
++    uint8_t  header[4];
++    uint8_t  resp_upiu[48];
++    uint8_t  reserved[80];
++} __attribute__((packed, aligned(128)));
++
++/* UTP Task Management Response Descriptor */
++struct utp_tmrd_resp {
++    uint8_t  header[4];
++    uint8_t  resp_upiu[48];
++} __attribute__((packed, aligned(128)));
++
++static volatile uint32_t *ufs_base = NULL;
++static volatile uint32_t *ufs_ice_base = NULL;
++static struct utp_trd *utrd_base = NULL;
++static struct utp_tsrd *utrsd_base = NULL;
++static struct utp_tmrd *utmrd_base = NULL;
++static struct utp_tmrd_resp *utmrd_resp_base = NULL;
++static uint32_t *prdt_base = NULL;
++static int ufs_irq = A80_UFS_IRQ;
++
++static inline uint32_t
++ufs_read(uint32_t offset)
++{
++    return ufs_base[offset / 4];
++}
++
++static inline void
++ufs_write(uint32_t offset, uint32_t val)
++{
++    ufs_base[offset / 4] = val;
++}
++
++static inline uint32_t
++ufs_ice_read(uint32_t offset)
++{
++    return ufs_ice_base[offset / 4];
++}
++
++static inline void
++ufs_ice_write(uint32_t offset, uint32_t val)
++{
++    ufs_ice_base[offset / 4] = val;
++}
++
++void
++a80_ufs_init(void)
++{
++    printf("UFS: Initializing controller at 0x%llx\n", A80_UFS_BASE);
++
++    ufs_base = (volatile uint32_t *)A80_UFS_BASE;
++    ufs_ice_base = (volatile uint32_t *)A80_UFS_ICE_BASE;
++
++    /* Check controller version */
++    uint32_t ver = ufs_read(UFS_REG_VER);
++    printf("UFS: Version 0x%x\n", ver);
++
++    /* Check capabilities */
++    uint32_t cap = ufs_read(UFS_REG_CONTROLLER_CAP);
++    printf("UFS: Controller capabilities 0x%x\n", cap);
++
++    /* Enable controller */
++    ufs_write(UFS_REG_HCE, UFS_HCE_DP_OP | UFS_HCE_UIC_OP);
++
++    /* Wait for controller ready */
++    int timeout = 100000;
++    while (!(ufs_read(UFS_REG_HCS) & UFS_HCS_DP_OP) && timeout--) {
++        /* Wait */
++    }
++    if (timeout <= 0) {
++        printf("UFS: Controller enable timeout\n");
++        return;
++    }
++
++    printf("UFS: Controller enabled\n");
++
++    /* Allocate descriptor memory (must be 128-byte aligned) */
++    utrd_base = (struct utp_trd *)kmem_alloc(kernel_map, 32 * sizeof(struct utp_trd));
++    utrsd_base = (struct utp_tsrd *)kmem_alloc(kernel_map, 32 * sizeof(struct utp_tsrd));
++    utmrd_base = (struct utp_tmrd *)kmem_alloc(kernel_map, 8 * sizeof(struct utp_tmrd));
++    utmrd_resp_base = (struct utp_tmrd_resp *)kmem_alloc(kernel_map, 8 * sizeof(struct utp_tmrd_resp));
++    prdt_base = (uint32_t *)kmem_alloc(kernel_map, 32 * 8 * sizeof(uint32_t));
++
++    /* Set base addresses */
++    uint64_t utrd_phys = (uint64_t)utrd_base;
++    uint64_t utrsd_phys = (uint64_t)utrsd_base;
++    uint64_t utmrd_phys = (uint64_t)utmrd_base;
++
++    ufs_write(UFS_REG_UTP_TASK_REQ_LIST_BASE, (uint32_t)utrd_phys);
++    ufs_write(UFS_REG_UTP_TASK_REQ_LIST_BASE_HI, (uint32_t)(utrd_phys >> 32));
++    ufs_write(UFS_REG_UTP_RSP_LIST_BASE, (uint32_t)utrsd_phys);
++    ufs_write(UFS_REG_UTP_RSP_LIST_BASE_HI, (uint32_t)(utrsd_phys >> 32));
++    ufs_write(UFS_REG_UTMRLBA, (uint32_t)utmrd_phys);
++    ufs_write(UFS_REG_UTMRLBA_HI, (uint32_t)(utmrd_phys >> 32));
++
++    /* Enable interrupts */
++    ufs_write(UFS_REG_IE, UFS_IS_UCCS | UFS_IS_UE | UFS_IS_UTRD | UFS_IS_UIC_CMD_COMP);
++
++    printf("UFS: Initialization complete\n");
++}
++
++int
++a80_ufs_read_blocks(uint64_t lba, uint32_t count, void *buffer)
++{
++    if (utrd_base == NULL) {
++        return -1;
++    }
++
++    /* Build UPIU command */
++    struct utp_trd *trd = &utrd_base[0];
++    memset(trd, 0, sizeof(*trd));
++
++    /* Command UPIU */
++    trd->cmd_upiu[0] = 0x01;  /* Command type: SCSI */
++    trd->cmd_upiu[1] = 0x00;  /* Flags */
++    trd->cmd_upiu[2] = 0x00;  /* LUN */
++    trd->cmd_upiu[3] = 0x01;  /* Task tag */
++
++    /* SCSI READ(10) command */
++    trd->cmd_upiu[8]  = 0x28;  /* READ(10) */
++    trd->cmd_upiu[9]  = 0x00;  /* LUN + flags */
++    trd->cmd_upiu[10] = (lba >> 24) & 0xFF;
++    trd->cmd_upiu[11] = (lba >> 16) & 0xFF;
++    trd->cmd_upiu[12] = (lba >> 8) & 0xFF;
++    trd->cmd_upiu[13] = lba & 0xFF;
++    trd->cmd_upiu[14] = 0x00;
++    trd->cmd_upiu[15] = (count >> 8) & 0xFF;
++    trd->cmd_upiu[16] = count & 0xFF;
++    trd->cmd_upiu[17] = 0x00;
++
++    /* Set up PRDT */
++    uint32_t *prdt = (uint32_t *)((uint8_t *)trd + 100);
++    uint64_t buf_phys = (uint64_t)buffer;
++    prdt[0] = (uint32_t)buf_phys;
++    prdt[1] = (uint32_t)(buf_phys >> 32);
++    prdt[2] = count * 512;  /* Byte count */
++    prdt[3] = 0x80000000;   /* Last PRDT entry */
++
++    /* Ring doorbell */
++    ufs_write(UFS_REG_UTP_TASK_REQ_DOORBELL, 1);
++
++    /* Wait for completion */
++    int timeout = 1000000;
++    while (!(ufs_read(UFS_REG_IS) & UFS_IS_UTRD) && timeout--) {
++        /* Wait */
++    }
++
++    if (timeout <= 0) {
++        printf("UFS: Read timeout\n");
++        return -1;
++    }
++
++    /* Clear interrupt */
++    ufs_write(UFS_REG_IS, UFS_IS_UTRD);
++
++    /* Check response */
++    struct utp_tsrd *tsrd = &utrsd_base[0];
++    if (tsrd->resp_upiu[0] != 0x01 || tsrd->resp_upiu[1] != 0x00) {
++        printf("UFS: Read failed, response: 0x%x 0x%x\n", tsrd->resp_upiu[0], tsrd->resp_upiu[1]);
++        return -1;
++    }
++
++    return 0;
++}
++
++int
++a80_ufs_write_blocks(uint64_t lba, uint32_t count, const void *buffer)
++{
++    if (utrd_base == NULL) {
++        return -1;
++    }
++
++    struct utp_trd *trd = &utrd_base[0];
++    memset(trd, 0, sizeof(*trd));
++
++    trd->cmd_upiu[0] = 0x01;
++    trd->cmd_upiu[1] = 0x00;
++    trd->cmd_upiu[2] = 0x00;
++    trd->cmd_upiu[3] = 0x01;
++
++    /* SCSI WRITE(10) command */
++    trd->cmd_upiu[8]  = 0x2A;  /* WRITE(10) */
++    trd->cmd_upiu[9]  = 0x00;
++    trd->cmd_upiu[10] = (lba >> 24) & 0xFF;
++    trd->cmd_upiu[11] = (lba >> 16) & 0xFF;
++    trd->cmd_upiu[12] = (lba >> 8) & 0xFF;
++    trd->cmd_upiu[13] = lba & 0xFF;
++    trd->cmd_upiu[14] = 0x00;
++    trd->cmd_upiu[15] = (count >> 8) & 0xFF;
++    trd->cmd_upiu[16] = count & 0xFF;
++    trd->cmd_upiu[17] = 0x00;
++
++    uint32_t *prdt = (uint32_t *)((uint8_t *)trd + 100);
++    uint64_t buf_phys = (uint64_t)buffer;
++    prdt[0] = (uint32_t)buf_phys;
++    prdt[1] = (uint32_t)(buf_phys >> 32);
++    prdt[2] = count * 512;
++    prdt[3] = 0x80000000;
++
++    ufs_write(UFS_REG_UTP_TASK_REQ_DOORBELL, 1);
++
++    int timeout = 1000000;
++    while (!(ufs_read(UFS_REG_IS) & UFS_IS_UTRD) && timeout--) {
++        /* Wait */
++    }
++
++    if (timeout <= 0) {
++        printf("UFS: Write timeout\n");
++        return -1;
++    }
++
++    ufs_write(UFS_REG_IS, UFS_IS_UTRD);
++
++    struct utp_tsrd *tsrd = &utrsd_base[0];
++    if (tsrd->resp_upiu[0] != 0x01 || tsrd->resp_upiu[1] != 0x00) {
++        printf("UFS: Write failed, response: 0x%x 0x%x\n", tsrd->resp_upiu[0], tsrd->resp_upiu[1]);
++        return -1;
++    }
++
++    return 0;
++}
+diff --git a/osfmk/arm64/a80_ufs.h b/osfmk/arm64/a80_ufs.h
+new file mode 100644
+index 0000000..yyyyyyy
+--- /dev/null
++++ b/osfmk/arm64/a80_ufs.h
+@@ -0,0 +1,80 @@
++#ifndef _ARM64_A80_UFS_H_
++#define _ARM64_A80_UFS_H_
++
++#include <stdint.h>
++
++__BEGIN_DECLS
++
++void a80_ufs_init(void);
++int a80_ufs_read_blocks(uint64_t lba, uint32_t count, void *buffer);
++int a80_ufs_write_blocks(uint64_t lba, uint32_t count, const void *buffer);
++
++__END_DECLS
++
++#endif /* _ARM64_A80_UFS_H_ */
+diff --git a/osfmk/arm64/startup.c b/osfmk/arm64/startup.c
+index xxxxxxx..yyyyyyy 100644
+--- a/osfmk/arm64/startup.c
++++ b/osfmk/arm64/startup.c
+@@ -50,6 +50,8 @@
+ #include <kern/machine.h>
+ #include <kern/processor.h>
+ #include <kern/task.h>
++#include <arm64/a80.h>
++#include <arm64/a80_ufs.h>
+ #include <arm64/a80_timer.h>
+ #include <arm64/a80_gic.h>
+
+ #ifdef __LP64__
+@@ -200,6 +202,12 @@
+
+ void
+ arm64_start(void)
+ {
++#if MACHINE_SDMMAGPIE
++    a80_ufs_init();
++#endif
++
+     /* ... existing initialization ... */
+ }
+diff --git a/osfmk/arm64/Makefile b/osfmk/arm64/Makefile
+index xxxxxxx..yyyyyyy 100644
+--- a/osfmk/arm64/Makefile
++++ b/osfmk/arm64/Makefile
+@@ -10,6 +10,8 @@
+
+ OBJS = \
+ 	startup.o \
+ 	psci.o \
+ 	a80_timer.o \
+ 	a80_gic.o \
++	a80_ufs.o \
+ 	trap.o \
+ 	exception.o \
+ 	pte.o \

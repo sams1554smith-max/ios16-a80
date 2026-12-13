@@ -1,0 +1,314 @@
+diff --git a/osfmk/arm64/a80_touch.c b/osfmk/arm64/a80_touch.c
+new file mode 100644
+index 0000000..yyyyyyy
+--- /dev/null
++++ b/osfmk/arm64/a80_touch.c
+@@ -0,0 +1,400 @@
++/*
++ * Touchscreen driver for Qualcomm sdmmagpie (Galaxy A80)
++ * Synaptics TDI on I2C (i2c@a8c000, addr 0x50)
++ * Based on Linux synaptics_tdi driver
++ */
++#include <kern/kern_types.h>
++#include <kern/debug.h>
++#include <kern/malloc.h>
++#include <kern/locks.h>
++#include <arm64/a80.h>
++#include <arm64/a80_touch.h>
++
++/* I2C controller (QUP) register offsets */
++#define I2C_REG_BASE            0x0000
++#define I2C_CONFIG              0x0000
++#define I2C_STATE               0x0004
++#define I2C_MSTR_CMD            0x0008
++#define I2C_MSTR_ADDR           0x000C
++#define I2C_MSTR_DATA           0x0010
++#define I2C_MSTR_STATUS         0x0014
++#define I2C_MSTR_BUF            0x0018
++#define I2C_SLV_ADDR            0x0020
++#define I2C_SLV_DATA            0x0024
++#define I2C_SLV_STATUS          0x0028
++#define I2C_INTR_MASK           0x0030
++#define I2C_INTR_STATUS         0x0034
++#define I2C_INTR_CLEAR          0x0038
++#define I2C_DMA_CONFIG          0x0040
++#define I2C_DMA_RX_CFG          0x0044
++#define I2C_DMA_TX_CFG          0x0048
++#define I2C_FIFO_CONFIG         0x0050
++
++#define I2C_CONFIG_ENABLE       (1 << 0)
++#define I2C_CONFIG_MASTER       (1 << 1)
++#define I2C_CONFIG_10BIT        (1 << 2)
++#define I2C_CONFIG_FAST         (1 << 3)
++#define I2C_CONFIG_HS           (1 << 4)
++
++#define I2C_MSTR_CMD_START      (1 << 0)
++#define I2C_MSTR_CMD_READ       (1 << 1)
++#define I2C_MSTR_CMD_WRITE      (1 << 2)
++#define I2C_MSTR_CMD_STOP       (1 << 3)
++#define I2C_MSTR_CMD_NACK       (1 << 4)
++
++#define I2C_STATE_BUSY          (1 << 0)
++#define I2C_STATE_MSTR_BUSY     (1 << 1)
++#define I2C_STATE_ARB_LOST      (1 << 2)
++#define I2C_STATE_NACK          (1 << 3)
++
++#define I2C_MSTR_STATUS_DONE    (1 << 0)
++#define I2C_MSTR_STATUS_NACK    (1 << 1)
++#define I2C_MSTR_STATUS_ARB     (1 << 2)
++#define I2C_MSTR_STATUS_BUSY    (1 << 3)
++
++/* Synaptics TDI commands */
++#define SYNA_TDI_CMD_RESET      0x01
++#define SYNA_TDI_CMD_GET_INFO   0x02
++#define SYNA_TDI_CMD_GET_CONFIG 0x03
++#define SYNA_TDI_CMD_SET_CONFIG 0x04
++#define SYNA_TDI_CMD_FLASH      0x05
++#define SYNA_TDI_CMD_RUN_TEST   0x06
++#define SYNA_TDI_CMD_GET_TOUCH  0x10
++#define SYNA_TDI_CMD_GET_GESTURE 0x11
++
++static volatile uint32_t *i2c_base = NULL;
++static int touch_irq = -1;
++static bool touch_initialized = false;
++static int touch_width = 1080;
++static int touch_height = 2340;
++
++static inline uint32_t
++i2c_read(uint32_t offset)
++{
++    return i2c_base[offset / 4];
++}
++
++static inline void
++i2c_write(uint32_t offset, uint32_t val)
++{
++    i2c_base[offset / 4] = val;
++}
++
++static int
++i2c_wait_idle(void)
++{
++    int timeout = 100000;
++    while (timeout--) {
++        if (!(i2c_read(I2C_STATE) & I2C_STATE_BUSY)) {
++            return 0;
++        }
++    }
++    return -1;
++}
++
++static int
++i2c_wait_done(void)
++{
++    int timeout = 100000;
++    while (timeout--) {
++        uint32_t status = i2c_read(I2C_MSTR_STATUS);
++        if (status & I2C_MSTR_STATUS_DONE) {
++            return 0;
++        }
++        if (status & (I2C_MSTR_STATUS_NACK | I2C_MSTR_STATUS_ARB)) {
++            return -1;
++        }
++    }
++    return -1;
++}
++
++int
++i2c_write_bytes(uint8_t addr, const uint8_t *data, int len)
++{
++    if (i2c_wait_idle() < 0) return -1;
++
++    i2c_write(I2C_MSTR_ADDR, addr << 1);  /* 7-bit address + write bit */
++
++    for (int i = 0; i < len; i++) {
++        i2c_write(I2C_MSTR_DATA, data[i]);
++        i2c_write(I2C_MSTR_CMD, I2C_MSTR_CMD_WRITE | (i == len-1 ? I2C_MSTR_CMD_STOP : 0));
++        if (i2c_wait_done() < 0) return -1;
++    }
++    return 0;
++}
++
++int
++i2c_read_bytes(uint8_t addr, uint8_t *data, int len)
++{
++    if (i2c_wait_idle() < 0) return -1;
++
++    i2c_write(I2C_MSTR_ADDR, (addr << 1) | 1);  /* 7-bit address + read bit */
++
++    for (int i = 0; i < len; i++) {
++        i2c_write(I2C_MSTR_CMD, I2C_MSTR_CMD_READ | (i == len-1 ? I2C_MSTR_CMD_STOP : 0) | (i == len-1 ? I2C_MSTR_CMD_NACK : 0));
++        if (i2c_wait_done() < 0) return -1;
++        data[i] = i2c_read(I2C_MSTR_DATA) & 0xFF;
++    }
++    return 0;
++}
++
++int
++i2c_write_read(uint8_t addr, const uint8_t *wdata, int wlen, uint8_t *rdata, int rlen)
++{
++    if (i2c_wait_idle() < 0) return -1;
++
++    /* Write phase */
++    i2c_write(I2C_MSTR_ADDR, addr << 1);
++    for (int i = 0; i < wlen; i++) {
++        i2c_write(I2C_MSTR_DATA, wdata[i]);
++        i2c_write(I2C_MSTR_CMD, I2C_MSTR_CMD_WRITE);
++        if (i2c_wait_done() < 0) return -1;
++    }
++
++    /* Repeated start for read */
++    i2c_write(I2C_MSTR_ADDR, (addr << 1) | 1);
++    for (int i = 0; i < rlen; i++) {
++        i2c_write(I2C_MSTR_CMD, I2C_MSTR_CMD_READ | (i == rlen-1 ? I2C_MSTR_CMD_STOP : 0) | (i == rlen-1 ? I2C_MSTR_CMD_NACK : 0));
++        if (i2c_wait_done() < 0) return -1;
++        rdata[i] = i2c_read(I2C_MSTR_DATA) & 0xFF;
++    }
++    return 0;
++}
++
++void
++a80_touch_init(void)
++{
++    printf("Touch: Initializing Synaptics on I2C bus %d addr 0x%x\n", A80_TOUCH_I2C_BUS, A80_TOUCH_I2C_ADDR);
++
++    /* Map I2C controller for touch bus */
++    uint32_t i2c_bases[] = A80_I2C_BASES;
++    if (A80_TOUCH_I2C_BUS < A80_I2C_COUNT) {
++        i2c_base = (volatile uint32_t *)i2c_bases[A80_TOUCH_I2C_BUS];
++    } else {
++        printf("Touch: Invalid I2C bus %d\n", A80_TOUCH_I2C_BUS);
++        return;
++    }
++
++    /* Enable I2C controller */
++    i2c_write(I2C_CONFIG, I2C_CONFIG_ENABLE | I2C_CONFIG_MASTER | I2C_CONFIG_FAST);
++
++    /* Reset touch controller */
++    uint8_t reset_cmd = SYNA_TDI_CMD_RESET;
++    i2c_write_bytes(A80_TOUCH_I2C_ADDR, &reset_cmd, 1);
++
++    /* Wait for reset */
++    for (volatile int i = 0; i < 100000; i++);
++
++    /* Get device info */
++    uint8_t info_cmd = SYNA_TDI_CMD_GET_INFO;
++    uint8_t info[32];
++    if (i2c_write_read(A80_TOUCH_I2C_ADDR, &info_cmd, 1, info, 32) == 0) {
++        printf("Touch: Firmware ID: 0x%x, Config ID: 0x%x\n", info[0], info[1]);
++    }
++
++    /* Configure touch reporting */
++    uint8_t config[] = {
++        SYNA_TDI_CMD_SET_CONFIG,
++        0x01,  /* Report rate */
++        0x0A,  /* 100Hz */
++        0x01,  /* Enable gestures */
++    };
++    i2c_write_bytes(A80_TOUCH_I2C_ADDR, config, sizeof(config));
++
++    touch_initialized = true;
++    printf("Touch: Initialization complete\n");
++}
++
++bool
++a80_touch_read(int *x, int *y, int *pressure)
++{
++    if (!touch_initialized) return false;
++
++    uint8_t cmd = SYNA_TDI_CMD_GET_TOUCH;
++    uint8_t data[16];
++
++    if (i2c_write_read(A80_TOUCH_I2C_ADDR, &cmd, 1, data, sizeof(data)) < 0) {
++        return false;
++    }
++
++    /* Parse touch data (format depends on firmware) */
++    /* Simplified: assume first touch coordinates */
++    if (data[0] & 0x01) {  /* Touch valid */
++        *x = (data[1] << 8) | data[2];
++        *y = (data[3] << 8) | data[4];
++        *pressure = data[5];
++        return true;
++    }
++
++    return false;
++}
++
++void
++a80_touch_irq_handler(void)
++{
++    int x, y, pressure;
++    if (a80_touch_read(&x, &y, &pressure)) {
++        /* Inject into input subsystem */
++        printf("Touch: x=%d y=%d pressure=%d\n", x, y, pressure);
++        /* TODO: Call IOKit HID event injection */
++    }
++}
+diff --git a/osfmk/arm64/a80_touch.h b/osfmk/arm64/a80_touch.h
+new file mode 100644
+index 0000000..yyyyyyy
+--- /dev/null
++++ b/osfmk/arm64/a80_touch.h
+@@ -0,0 +1,80 @@
++#ifndef _ARM64_A80_TOUCH_H_
++#define _ARM64_A80_TOUCH_H_
++
++#include <stdint.h>
++#include <stdbool.h>
++
++__BEGIN_DECLS
++
++void a80_touch_init(void);
++bool a80_touch_read(int *x, int *y, int *pressure);
++void a80_touch_irq_handler(void);
++
++__END_DECLS
++
++#endif /* _ARM64_A80_TOUCH_H_ */
+diff --git a/osfmk/arm64/startup.c b/osfmk/arm64/startup.c
+index xxxxxxx..yyyyyyy 100644
+--- a/osfmk/arm64/startup.c
++++ b/osfmk/arm64/startup.c
+@@ -50,6 +50,8 @@
+ #include <kern/machine.h>
+ #include <kern/processor.h>
+ #include <kern/task.h>
++#include <arm64/a80.h>
++#include <arm64/a80_touch.h>
+ #include <arm64/a80_timer.h>
+ #include <arm64/a80_gic.h>
+ #include <arm64/a80_ufs.h>
+ #include <arm64/a80_display.h>
+ #include <arm64/a80_pmic.h>
+
+ #ifdef __LP64__
+@@ -200,6 +202,12 @@
+
+ void
+ arm64_start(void)
+ {
++#if MACHINE_SDMMAGPIE
++    a80_touch_init();
++#endif
++
+     /* ... existing initialization ... */
+ }
+diff --git a/osfmk/arm64/Makefile b/osfmk/arm64/Makefile
+index xxxxxxx..yyyyyyy 100644
+--- a/osfmk/arm64/Makefile
++++ b/osfmk/arm64/Makefile
+@@ -10,6 +10,8 @@
+
+ OBJS = \
+ 	startup.o \
+ 	psci.o \
+ 	a80_timer.o \
+ 	a80_gic.o \
+ 	a80_ufs.o \
+ 	a80_display.o \
+ 	a80_pmic.o \
++	a80_touch.o \
+ 	trap.o \
+ 	exception.o \
+ 	pte.o \

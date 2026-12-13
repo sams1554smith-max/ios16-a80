@@ -1,0 +1,349 @@
+diff --git a/osfmk/arm64/a80_display.c b/osfmk/arm64/a80_display.c
+new file mode 100644
+index 0000000..yyyyyyy
+--- /dev/null
++++ b/osfmk/arm64/a80_display.c
+@@ -0,0 +1,500 @@
++/*
++ * Display driver for Qualcomm sdmmagpie (Galaxy A80)
++ * MDSS/SDE at 0x0AE00000, DSI at 0x0AE90000
++ * Based on Linux MSM DRM/KMS driver
++ */
++#include <kern/kern_types.h>
++#include <kern/debug.h>
++#include <kern/malloc.h>
++#include <vm/vm_map.h>
++#include <arm64/a80.h>
++#include <arm64/a80_display.h>
++
++/* MDP register offsets */
++#define MDP_REG_BASE            0x00000
++#define MDP_REG_VBIF_BASE       0x0B0000
++#define MDP_REG_REGDM_BASE      0x0AC000
++
++#define MDP_SSPP_SRC_FORMAT     0x0100
++#define MDP_SSPP_SRC_UNPACK     0x0104
++#define MDP_SSPP_SRC_XY         0x0108
++#define MDP_SSPP_SRC_SIZE       0x010C
++#define MDP_SSPP_SRC_H_SIZE     0x0110
++#define MDP_SSPP_SRC_V_SIZE     0x0114
++#define MDP_SSPP_DEST_SIZE      0x0118
++#define MDP_SSPP_DEST_XY        0x011C
++#define MDP_SSPP_SCALER_CONFIG  0x0120
++#define MDP_SSPP_OUT_FORMAT     0x0124
++#define MDP_SSPP_OUT_UNPACK     0x0128
++#define MDP_SSPP_CSC_0          0x0130
++#define MDP_SSPP_CSC_1          0x0134
++#define MDP_SSPP_CSC_2          0x0138
++#define MDP_SSPP_CSC_3          0x013C
++#define MDP_SSPP_CSC_4          0x0140
++#define MDP_SSPP_CSC_5          0x0144
++#define MDP_SSPP_CSC_6          0x0148
++#define MDP_SSPP_CSC_7          0x014C
++#define MDP_SSPP_CSC_8          0x0150
++#define MDP_SSPP_CSC_9          0x0154
++
++#define MDP_MIXER_STAGE_BASE    0x0200
++#define MDP_MIXER_LAYER_SIZE    0x0010
++#define MDP_MIXER_LAYER_XY      0x0000
++#define MDP_MIXER_LAYER_SIZE    0x0004
++#define MDP_MIXER_LAYER_ALPHA   0x0008
++#define MDP_MIXER_LAYER_ZORDER  0x000C
++
++#define MDP_MIXER_OUT_SIZE      0x0100
++#define MDP_MIXER_OUT_XY        0x0104
++#define MDP_MIXER_CONFIG        0x0108
++#define MDP_MIXER_BG_COLOR      0x010C
++
++#define MDP_CTL_BASE            0x0300
++#define MDP_CTL_FLUSH           0x0000
++#define MDP_CTL_START           0x0004
++#define MDP_CTL_STOP            0x0008
++#define MDP_CTL_CONFIG          0x000C
++#define MDP_CTL_STATUS          0x0010
++
++#define MDP_VBIF_BASE           0x0B0000
++#define MDP_VBIF_IN_RD_LIM      0x0000
++#define MDP_VBIF_IN_WR_LIM      0x0004
++#define MDP_VBIF_OUT_RD_LIM     0x0008
++#define MDP_VBIF_OUT_WR_LIM     0x000C
++
++/* DSI register offsets */
++#define DSI_REG_BASE            0x0000
++#define DSI_CTRL                0x0000
++#define DSI_CLK_CTRL            0x0004
++#define DSI_TIMING_1            0x0010
++#define DSI_TIMING_2            0x0014
++#define DSI_TIMING_3            0x0018
++#define DSI_TIMING_4            0x001C
++#define DSI_TIMING_5            0x0020
++#define DSI_TIMING_6            0x0024
++#define DSI_TIMING_7            0x0028
++#define DSI_TIMING_8            0x002C
++#define DSI_TIMING_9            0x0030
++#define DSI_TIMING_10           0x0034
++#define DSI_TIMING_11           0x0038
++#define DSI_TIMING_12           0x003C
++#define DSI_INT_CTRL            0x0040
++#define DSI_INT_STATUS          0x0044
++#define DSI_CMD_MODE_CTRL       0x0050
++#define DSI_VIDEO_MODE_CTRL     0x0054
++#define DSI_HSYNC_POLARITY      0x0060
++#define DSI_VSYNC_POLARITY      0x0064
++#define DSI_DPI_CTRL            0x0070
++#define DSI_DPI_CONFIG          0x0074
++#define DSI_DPI_INT_COLOR       0x0078
++#define DSI_DPI_VSYNC           0x007C
++#define DSI_DPI_HSYNC           0x0080
++#define DSI_DPI_DE              0x0084
++#define DSI_DPI_BORDER          0x0088
++#define DSI_DPI_TOTAL           0x008C
++#define DSI_DPI_ACTIVE          0x0090
++#define DSI_DPI_HBP             0x0094
++#define DSI_DPI_HFP             0x0098
++#define DSI_DPI_VBP             0x009C
++#define DSI_DSI_VFP             0x00A0
++#define DSI_CMD_DMA_CTRL        0x0100
++#define DSI_CMD_DMA_ADDR        0x0104
++#define DSI_CMD_DMA_SIZE        0x0108
++#define DSI_CMD_DMA_STATUS      0x010C
++
++static volatile uint32_t *mdp_base = NULL;
++static volatile uint32_t *dsi_base = NULL;
++static volatile uint32_t *vbif_base = NULL;
++static void *framebuffer = NULL;
++static int fb_width = 1080;
++static int fb_height = 2340;
++static int fb_stride = 1080 * 4;
++static int fb_format = 0; /* ARGB8888 */
++
++static inline uint32_t
++mdp_read(uint32_t offset)
++{
++    return mdp_base[offset / 4];
++}
++
++static inline void
++mdp_write(uint32_t offset, uint32_t val)
++{
++    mdp_base[offset / 4] = val;
++}
++
++static inline uint32_t
++dsi_read(uint32_t offset)
++{
++    return dsi_base[offset / 4];
++}
++
++static inline void
++dsi_write(uint32_t offset, uint32_t val)
++{
++    dsi_base[offset / 4] = val;
++}
++
++static inline uint32_t
++vbif_read(uint32_t offset)
++{
++    return vbif_base[offset / 4];
++}
++
++static inline void
++vbif_write(uint32_t offset, uint32_t val)
++{
++    vbif_base[offset / 4] = val;
++}
++
++void
++a80_display_init(void)
++{
++    printf("Display: Initializing MDSS/SDE at 0x%llx\n", A80_MDP_BASE);
++
++    mdp_base = (volatile uint32_t *)A80_MDP_BASE;
++    dsi_base = (volatile uint32_t *)A80_DSI0_BASE;
++    vbif_base = (volatile uint32_t *)A80_MDP_VBIF_BASE;
++
++    /* Allocate framebuffer (must be physically contiguous) */
++    size_t fb_size = fb_stride * fb_height;
++    framebuffer = kmem_alloc(kernel_map, fb_size);
++    if (framebuffer == NULL) {
++        printf("Display: Failed to allocate framebuffer\n");
++        return;
++    }
++    memset(framebuffer, 0, fb_size);
++
++    printf("Display: Framebuffer at %p (%dx%d)\n", framebuffer, fb_width, fb_height);
++
++    /* Configure VBIF for framebuffer access */
++    vbif_write(MDP_VBIF_IN_RD_LIM, 0xFFFFFFFF);
++    vbif_write(MDP_VBIF_IN_WR_LIM, 0xFFFFFFFF);
++    vbif_write(MDP_VBIF_OUT_RD_LIM, 0xFFFFFFFF);
++    vbif_write(MDP_VBIF_OUT_WR_LIM, 0xFFFFFFFF);
++
++    /* Configure SSPP (Source) for layer 0 */
++    mdp_write(MDP_SSPP_SRC_FORMAT, 0x00010808); /* ARGB8888, non-tiled */
++    mdp_write(MDP_SSPP_SRC_UNPACK, 0x00000000);
++    mdp_write(MDP_SSPP_SRC_XY, 0);
++    mdp_write(MDP_SSPP_SRC_SIZE, (fb_height << 16) | fb_width);
++    mdp_write(MDP_SSPP_SRC_H_SIZE, (fb_width << 16) | fb_width);
++    mdp_write(MDP_SSPP_SRC_V_SIZE, (fb_height << 16) | fb_height);
++    mdp_write(MDP_SSPP_DEST_SIZE, (fb_height << 16) | fb_width);
++    mdp_write(MDP_SSPP_DEST_XY, 0);
++
++    /* Configure mixer */
++    mdp_write(MDP_MIXER_OUT_SIZE, (fb_height << 16) | fb_width);
++    mdp_write(MDP_MIXER_OUT_XY, 0);
++    mdp_write(MDP_MIXER_BG_COLOR, 0xFF000000); /* Black background */
++    mdp_write(MDP_MIXER_CONFIG, 0x00000001);  /* Enable mixer */
++
++    /* Configure layer 0 */
++    mdp_write(MDP_MIXER_STAGE_BASE + MDP_MIXER_LAYER_XY, 0);
++    mdp_write(MDP_MIXER_STAGE_BASE + MDP_MIXER_LAYER_SIZE, (fb_height << 16) | fb_width);
++    mdp_write(MDP_MIXER_STAGE_BASE + MDP_MIXER_LAYER_ALPHA, 0xFF);
++    mdp_write(MDP_MIXER_STAGE_BASE + MDP_MIXER_LAYER_ZORDER, 0);
++
++    /* Set framebuffer address */
++    uint64_t fb_phys = (uint64_t)framebuffer;
++    mdp_write(MDP_SSPP_SRC_FORMAT + 0x100, (uint32_t)fb_phys);      /* Base addr low */
++    mdp_write(MDP_SSPP_SRC_FORMAT + 0x104, (uint32_t)(fb_phys >> 32)); /* Base addr high */
++    mdp_write(MDP_SSPP_SRC_FORMAT + 0x108, fb_stride);              /* Stride */
++
++    /* Initialize DSI for Galaxy A80 panel (1080x2340, 60Hz) */
++    a80_dsi_init();
++
++    /* Start display */
++    mdp_write(MDP_CTL_BASE + MDP_CTL_FLUSH, 1);
++    mdp_write(MDP_CTL_BASE + MDP_CTL_START, 1);
++
++    printf("Display: Initialization complete\n");
++}
++
++void
++a80_dsi_init(void)
++{
++    printf("DSI: Initializing panel\n");
++
++    /* Reset DSI */
++    dsi_write(DSI_CTRL, 0x1);  /* Soft reset */
++    for (volatile int i = 0; i < 1000; i++);
++    dsi_write(DSI_CTRL, 0x0);
++
++    /* Configure DSI PHY */
++    dsi_write(DSI_CLK_CTRL, 0x00000003);  /* Enable byte clock and pixel clock */
++
++    /* Video mode timing for 1080x2340@60Hz */
++    /* These values are approximate - need panel spec */
++    dsi_write(DSI_TIMING_1, 0x00000000);
++    dsi_write(DSI_TIMING_2, 0x00000000);
++    dsi_write(DSI_TIMING_3, 0x00000000);
++    dsi_write(DSI_TIMING_4, 0x00000000);
++
++    /* Configure video mode */
++    dsi_write(DSI_VIDEO_MODE_CTRL, 0x00000001); /* Video mode enable */
++    dsi_write(DSI_DPI_CTRL, 0x00000001);        /* DPI interface enable */
++
++    /* DPI timing */
++    dsi_write(DSI_DPI_HSYNC, 0x00000020);  /* H sync width */
++    dsi_write(DSI_DPI_HBP, 0x00000028);    /* H back porch */
++    dsi_write(DSI_DPI_HFP, 0x00000010);    /* H front porch */
++    dsi_write(DSI_DPI_VSYNC, 0x00000004);  /* V sync width */
++    dsi_write(DSI_DPI_VBP, 0x00000010);    /* V back porch */
++    dsi_write(DSI_DSI_VFP, 0x00000008);    /* V front porch */
++
++    dsi_write(DSI_DPI_TOTAL, ((fb_height + 4 + 0x10 + 0x08) << 16) | (fb_width + 0x20 + 0x28 + 0x10));
++    dsi_write(DSI_DPI_ACTIVE, (fb_height << 16) | fb_width);
++
++    /* Enable DSI */
++    dsi_write(DSI_CTRL, 0x00000001);
++
++    printf("DSI: Panel initialized\n");
++}
++
++void
++a80_display_put_pixel(int x, int y, uint32_t color)
++{
++    if (x >= 0 && x < fb_width && y >= 0 && y < fb_height && framebuffer) {
++        uint32_t *fb = (uint32_t *)framebuffer;
++        fb[y * fb_stride / 4 + x] = color;
++    }
++}
++
++void
++a80_display_fill_rect(int x, int y, int w, int h, uint32_t color)
++{
++    if (framebuffer == NULL) return;
++    uint32_t *fb = (uint32_t *)framebuffer;
++    for (int row = y; row < y + h && row < fb_height; row++) {
++        for (int col = x; col < x + w && col < fb_width; col++) {
++            fb[row * fb_stride / 4 + col] = color;
++        }
++    }
++}
++
++void
++a80_display_flush(void)
++{
++    mdp_write(MDP_CTL_BASE + MDP_CTL_FLUSH, 1);
++}
+diff --git a/osfmk/arm64/a80_display.h b/osfmk/arm64/a80_display.h
+new file mode 100644
+index 0000000..yyyyyyy
+--- /dev/null
++++ b/osfmk/arm64/a80_display.h
+@@ -0,0 +1,80 @@
++#ifndef _ARM64_A80_DISPLAY_H_
++#define _ARM64_A80_DISPLAY_H_
++
++#include <stdint.h>
++
++__BEGIN_DECLS
++
++void a80_display_init(void);
++void a80_display_put_pixel(int x, int y, uint32_t color);
++void a80_display_fill_rect(int x, int y, int w, int h, uint32_t color);
++void a80_display_flush(void);
++
++__END_DECLS
++
++#endif /* _ARM64_A80_DISPLAY_H_ */
+diff --git a/osfmk/arm64/startup.c b/osfmk/arm64/startup.c
+index xxxxxxx..yyyyyyy 100644
+--- a/osfmk/arm64/startup.c
++++ b/osfmk/arm64/startup.c
+@@ -50,6 +50,8 @@
+ #include <kern/machine.h>
+ #include <kern/processor.h>
+ #include <kern/task.h>
++#include <arm64/a80.h>
++#include <arm64/a80_display.h>
+ #include <arm64/a80_timer.h>
+ #include <arm64/a80_gic.h>
+ #include <arm64/a80_ufs.h>
+
+ #ifdef __LP64__
+@@ -200,6 +202,12 @@
+
+ void
+ arm64_start(void)
+ {
++#if MACHINE_SDMMAGPIE
++    a80_display_init();
++#endif
++
+     /* ... existing initialization ... */
+ }
+diff --git a/osfmk/arm64/Makefile b/osfmk/arm64/Makefile
+index xxxxxxx..yyyyyyy 100644
+--- a/osfmk/arm64/Makefile
++++ b/osfmk/arm64/Makefile
+@@ -10,6 +10,8 @@
+
+ OBJS = \
+ 	startup.o \
+ 	psci.o \
+ 	a80_timer.o \
+ 	a80_gic.o \
+ 	a80_ufs.o \
++	a80_display.o \
+ 	trap.o \
+ 	exception.o \
+ 	pte.o \

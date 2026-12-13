@@ -1,0 +1,240 @@
+diff --git a/osfmk/arm64/a80_timer.c b/osfmk/arm64/a80_timer.c
+new file mode 100644
+index 0000000..yyyyyyy
+--- /dev/null
++++ b/osfmk/arm64/a80_timer.c
+@@ -0,0 +1,300 @@
++/*
++ * Timer driver for Qualcomm sdmmagpie (Galaxy A80)
++ * ARMv8 generic timer at 19.2MHz + QCOM platform timer
++ */
++#include <kern/kern_types.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <machine/machine_routines.h>
++#include <arm64/a80.h>
++#include <arm64/a80_timer.h>
++
++static volatile uint32_t *qcom_timer_base = NULL;
++static uint64_t timer_freq = A80_TIMER_FREQ;
++
++/* QCOM timer register offsets */
++#define QCOM_TIMER_CNTV_CTL       0x0000  /* Control register */
++#define QCOM_TIMER_CNTV_CVAL      0x0008  /* Compare value */
++#define QCOM_TIMER_CNTV_TVAL      0x0010  /* Timer value */
++#define QCOM_TIMER_CNTVCT         0x0018  /* Counter value (low) */
++#define QCOM_TIMER_CNTVCT_HI      0x001C  /* Counter value (high) */
++
++#define QCOM_TIMER_ENABLE         (1 << 0)
++#define QCOM_TIMER_IMASK          (1 << 1)
++#define QCOM_TIMER_ISTATUS        (1 << 2)
++
++/* ARMv8 generic timer system registers */
++#define CNTPCT_EL0_READ()         ({ uint64_t val; __asm__ volatile("mrs %0, cntpct_el0" : "=r"(val)); val; })
++#define CNTP_CTL_EL0_READ()       ({ uint64_t val; __asm__ volatile("mrs %0, cntp_ctl_el0" : "=r"(val)); val; })
++#define CNTP_CTL_EL0_WRITE(v)     __asm__ volatile("msr cntp_ctl_el0, %0" :: "r"(v))
++#define CNTP_CVAL_EL0_WRITE(v)    __asm__ volatile("msr cntp_cval_el0, %0" :: "r"(v))
++#define CNTP_TVAL_EL0_READ()      ({ uint64_t val; __asm__ volatile("mrs %0, cntp_tval_el0" : "=r"(val)); val; })
++
++#define CNTV_CTL_EL0_READ()       ({ uint64_t val; __asm__ volatile("mrs %0, cntv_ctl_el0" : "=r"(val)); val; })
++#define CNTV_CTL_EL0_WRITE(v)     __asm__ volatile("msr cntv_ctl_el0, %0" :: "r"(v))
++#define CNTV_CVAL_EL0_WRITE(v)    __asm__ volatile("msr cntv_cval_el0, %0" :: "r"(v))
++
++#define CNTFRQ_EL0_READ()         ({ uint64_t val; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(val)); val; })
++#define CNTFRQ_EL0_WRITE(v)       __asm__ volatile("msr cntfrq_el0, %0" :: "r"(v))
++
++static void
++a80_arm_timer_init(void)
++{
++    /* Set frequency register */
++    CNTFRQ_EL0_WRITE(timer_freq);
++
++    /* Enable physical timer, unmask interrupt */
++    CNTP_CTL_EL0_WRITE(QCOM_TIMER_ENABLE | QCOM_TIMER_IMASK);
++
++    /* Enable virtual timer for userspace */
++    CNTV_CTL_EL0_WRITE(QCOM_TIMER_ENABLE | QCOM_TIMER_IMASK);
++
++    printf("ARMv8 generic timer initialized at %llu Hz\n", timer_freq);
++}
++
++static void
++a80_qcom_timer_init(void)
++{
++    if (qcom_timer_base == NULL) {
++        /* Map QCOM timer region */
++        qcom_timer_base = (volatile uint32_t *)A80_QCOM_TIMER_BASE;
++    }
++
++    /* Enable QCOM timer */
++    qcom_timer_base[QCOM_TIMER_CNTV_CTL / 4] = QCOM_TIMER_ENABLE | QCOM_TIMER_IMASK;
++
++    printf("QCOM platform timer initialized at 0x%llx\n", A80_QCOM_TIMER_BASE);
++}
++
++void
++a80_timer_init(void)
++{
++    a80_arm_timer_init();
++    a80_qcom_timer_init();
++}
++
++uint64_t
++a80_timer_get_frequency(void)
++{
++    return timer_freq;
++}
++
++uint64_t
++a80_timer_read_counter(void)
++{
++    return CNTPCT_EL0_READ();
++}
++
++void
++a80_timer_set_deadline(uint64_t deadline)
++{
++    CNTP_CVAL_EL0_WRITE(deadline);
++}
++
++uint64_t
++a80_timer_get_deadline(void)
++{
++    uint64_t cval;
++    __asm__ volatile("mrs %0, cntp_cval_el0" : "=r"(cval));
++    return cval;
++}
++
++uint64_t
++a80_timer_get_tval(void)
++{
++    return CNTP_TVAL_EL0_READ();
++}
++
++void
++a80_timer_enable_int(void)
++{
++    CNTP_CTL_EL0_WRITE(CNTP_CTL_EL0_READ() & ~QCOM_TIMER_IMASK);
++}
++
++void
++a80_timer_disable_int(void)
++{
++    CNTP_CTL_EL0_WRITE(CNTP_CTL_EL0_READ() | QCOM_TIMER_IMASK);
++}
++
++bool
++a80_timer_check_int(void)
++{
++    return (CNTP_CTL_EL0_READ() & QCOM_TIMER_ISTATUS) != 0;
++}
++
++void
++a80_timer_clear_int(void)
++{
++    /* Write 1 to clear */
++    CNTP_CTL_EL0_WRITE(CNTP_CTL_EL0_READ() | QCOM_TIMER_ISTATUS);
++}
++
++/* Clock driver interface */
++void
++a80_clock_init(void)
++{
++    a80_timer_init();
++
++    /* Register with clock subsystem */
++    clock_register(&a80_clock_ops);
++}
++
++static uint64_t
++a80_clock_get_time(void)
++{
++    return a80_timer_read_counter();
++}
++
++static void
++a80_clock_set_deadline(uint64_t deadline)
++{
++    a80_timer_set_deadline(deadline);
++}
++
++static uint64_t
++a80_clock_get_frequency(void)
++{
++    return a80_timer_get_frequency();
++}
++
++struct clock_ops a80_clock_ops = {
++    .get_time = a80_clock_get_time,
++    .set_deadline = a80_clock_set_deadline,
++    .get_frequency = a80_clock_get_frequency,
++};
+diff --git a/osfmk/arm64/a80_timer.h b/osfmk/arm64/a80_timer.h
+new file mode 100644
+index 0000000..yyyyyyy
+--- /dev/null
++++ b/osfmk/arm64/a80_timer.h
+@@ -0,0 +1,80 @@
++#ifndef _ARM64_A80_TIMER_H_
++#define _ARM64_A80_TIMER_H_
++
++#include <stdint.h>
++#include <machine/clock.h>
++
++__BEGIN_DECLS
++
++void a80_timer_init(void);
++uint64_t a80_timer_get_frequency(void);
++uint64_t a80_timer_read_counter(void);
++void a80_timer_set_deadline(uint64_t deadline);
++uint64_t a80_timer_get_deadline(void);
++uint64_t a80_timer_get_tval(void);
++void a80_timer_enable_int(void);
++void a80_timer_disable_int(void);
++bool a80_timer_check_int(void);
++void a80_timer_clear_int(void);
++
++void a80_clock_init(void);
++
++extern struct clock_ops a80_clock_ops;
++
++__END_DECLS
++
++#endif /* _ARM64_A80_TIMER_H_ */
+diff --git a/osfmk/arm64/startup.c b/osfmk/arm64/startup.c
+index xxxxxxx..yyyyyyy 100644
+--- a/osfmk/arm64/startup.c
++++ b/osfmk/arm64/startup.c
+@@ -50,6 +50,8 @@
+ #include <kern/machine.h>
+ #include <kern/processor.h>
+ #include <kern/task.h>
++#include <arm64/a80.h>
++#include <arm64/a80_timer.h>
+
+ #ifdef __LP64__
+ #define STACK_SIZE 0x4000
+@@ -200,6 +202,12 @@
+
+ void
+ arm64_start(void)
+ {
++#if MACHINE_SDMMAGPIE
++    a80_timer_init();
++#endif
++
+     /* ... existing initialization ... */
+ }
+diff --git a/osfmk/arm64/Makefile b/osfmk/arm64/Makefile
+index xxxxxxx..yyyyyyy 100644
+--- a/osfmk/arm64/Makefile
++++ b/osfmk/arm64/Makefile
+@@ -10,6 +10,8 @@
+
+ OBJS = \
+ 	startup.o \
+ 	psci.o \
++	a80_timer.o \
+ 	trap.o \
+ 	exception.o \
+ 	pte.o \

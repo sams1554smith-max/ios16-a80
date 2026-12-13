@@ -1,0 +1,267 @@
+diff --git a/osfmk/arm64/startup.c b/osfmk/arm64/startup.c
+index xxxxxxx..yyyyyyy 100644
+--- a/osfmk/arm64/startup.c
++++ b/osfmk/arm64/startup.c
+@@ -50,6 +50,9 @@
+ #include <kern/machine.h>
+ #include <kern/processor.h>
+ #include <kern/task.h>
++#include <arm64/a80.h>
++#include <arm64/psci.h>
++
+ #ifdef __LP64__
+ #define STACK_SIZE 0x4000
+ #else
+@@ -200,6 +203,40 @@
+
+ void
+ arm64_start(void)
+ {
++#if MACHINE_SDMMAGPIE
++    /*
++     * On sdmmagpie, we're booted via PSCI from the shim.
++     * The shim has already set up MMU and identity mapping.
++     * We need to initialize secondary CPUs via PSCI.
++     */
++    extern void a80_init_secondary_cpus(void);
++    a80_init_secondary_cpus();
++#endif
++
+     /* ... existing initialization ... */
++
++    /* Initialize PSCI for power management */
++#if MACHINE_SDMMAGPIE
++    psci_init();
++#endif
+ }
+
+diff --git a/osfmk/arm64/psci.c b/osfmk/arm64/psci.c
+new file mode 100644
+index 0000000..yyyyyyy
+--- /dev/null
++++ b/osfmk/arm64/psci.c
+@@ -0,0 +1,250 @@
++/*
++ * PSCI (Power State Coordination Interface) implementation for sdmmagpie
++ * Based on ARM PSCI 1.0 specification
++ */
++#include <kern/debug.h>
++#include <arm64/psci.h>
++#include <arm64/a80.h>
++
++static bool psci_available = false;
++static uint32_t psci_version = 0;
++
++/*
++ * PSCI function IDs (ARM SMCCC)
++ */
++#define PSCI_VERSION            0x84000000
++#define PSCI_CPU_SUSPEND        0x84000001
++#define PSCI_CPU_OFF            0x84000002
++#define PSCI_CPU_ON             0x84000003
++#define PSCI_AFFINITY_INFO      0x84000004
++#define PSCI_MIGRATE_INFO_TYPE  0x84000005
++#define PSCI_MIGRATE_INFO_UP_CPU 0x84000006
++#define PSCI_SYSTEM_OFF         0x84000008
++#define PSCI_SYSTEM_RESET       0x84000009
++#define PSCI_SYSTEM_SUSPEND     0x8400000A
++#define PSCI_FEATURES           0x8400000B
++#define PSCI_CPU_FREEZE         0x8400000C
++#define PSCI_CPU_DEFAULT_SUSPEND 0x8400000D
++#define PSCI_NODE_HW_STATE      0x8400000E
++#define PSCI_SYSTEM_RESET2      0x8400000F
++#define PSCI_MEM_PROTECT        0x84000010
++#define PSCI_MEM_PROTECT_CHECK  0x84000011
++
++#define PSCI_RET_SUCCESS        0
++#define PSCI_RET_NOT_SUPPORTED  -1
++#define PSCI_RET_INVALID_PARAM  -2
++#define PSCI_RET_DENIED         -3
++#define PSCI_RET_ALREADY_ON     -4
++#define PSCI_RET_ON_PENDING     -5
++#define PSCI_RET_INTERNAL_FAIL  -6
++#define PSCI_RET_NOT_PRESENT    -7
++#define PSCI_RET_DISABLED       -8
++#define PSCI_RET_INVALID_ADDR   -9
++#define PSCI_RET_ALREADY_OFF    -10
++
++/*
++ * SMC calling convention for PSCI
++ */
++static uint64_t
++psci_smc(uint64_t fid, uint64_t arg0, uint64_t arg1, uint64_t arg2)
++{
++    uint64_t ret;
++    __asm__ volatile(
++        "mov x0, %1\n"
++        "mov x1, %2\n"
++        "mov x2, %3\n"
++        "mov x3, %4\n"
++        "smc #0\n"
++        "mov %0, x0\n"
++        : "=r"(ret)
++        : "r"(fid), "r"(arg0), "r"(arg1), "r"(arg2)
++        : "x0", "x1", "x2", "x3", "memory"
++    );
++    return ret;
++}
++
++void
++psci_init(void)
++{
++    uint64_t ret = psci_smc(PSCI_VERSION, 0, 0, 0);
++    psci_version = (uint32_t)ret;
++    psci_available = (ret >= 0x00010000); /* PSCI 1.0+ */
++    printf("PSCI: version 0x%x %s\n", psci_version, psci_available ? "available" : "unavailable");
++}
++
++bool
++psci_is_available(void)
++{
++    return psci_available;
++}
++
++int
++psci_cpu_on(uint64_t mpidr, uint64_t entry_point, uint64_t context_id)
++{
++    if (!psci_available) {
++        return PSCI_RET_NOT_SUPPORTED;
++    }
++    return (int)psci_smc(PSCI_CPU_ON, mpidr, entry_point, context_id);
++}
++
++int
++psci_cpu_off(void)
++{
++    if (!psci_available) {
++        return PSCI_RET_NOT_SUPPORTED;
++    }
++    return (int)psci_smc(PSCI_CPU_OFF, 0, 0, 0);
++}
++
++int
++psci_cpu_suspend(uint64_t power_state, uint64_t entry_point, uint64_t context_id)
++{
++    if (!psci_available) {
++        return PSCI_RET_NOT_SUPPORTED;
++    }
++    return (int)psci_smc(PSCI_CPU_SUSPEND, power_state, entry_point, context_id);
++}
++
++int
++psci_affinity_info(uint64_t mpidr, uint64_t lowest_affinity)
++{
++    if (!psci_available) {
++        return PSCI_RET_NOT_SUPPORTED;
++    }
++    return (int)psci_smc(PSCI_AFFINITY_INFO, mpidr, lowest_affinity, 0);
++}
++
++int
++psci_system_reset(void)
++{
++    if (!psci_available) {
++        return PSCI_RET_NOT_SUPPORTED;
++    }
++    return (int)psci_smc(PSCI_SYSTEM_RESET, 0, 0, 0);
++}
++
++int
++psci_system_off(void)
++{
++    if (!psci_available) {
++        return PSCI_RET_NOT_SUPPORTED;
++    }
++    return (int)psci_smc(PSCI_SYSTEM_OFF, 0, 0, 0);
++}
++
++int
++psci_features(uint32_t fid)
++{
++    if (!psci_available) {
++        return PSCI_RET_NOT_SUPPORTED;
++    }
++    return (int)psci_smc(PSCI_FEATURES, fid, 0, 0);
++}
++
++/*
++ * Secondary CPU initialization for sdmmagpie
++ * Called from arm64_start on primary CPU
++ */
++void
++a80_init_secondary_cpus(void)
++{
++    uint64_t mpidrs[] = {
++        A80_CPU1_MPIDR, A80_CPU2_MPIDR, A80_CPU3_MPIDR,
++        A80_CPU4_MPIDR, A80_CPU5_MPIDR, A80_CPU6_MPIDR, A80_CPU7_MPIDR
++    };
++    int count = sizeof(mpidrs) / sizeof(mpidrs[0]);
++
++    printf("PSCI: Bringing up %d secondary CPUs\n", count);
++
++    for (int i = 0; i < count; i++) {
++        int ret = psci_cpu_on(mpidrs[i], A80_KERNEL_LOAD_ADDR, 0);
++        if (ret == PSCI_RET_SUCCESS) {
++            printf("PSCI: CPU 0x%llx ON\n", mpidrs[i]);
++        } else {
++            printf("PSCI: CPU 0x%llx ON failed: %d\n", mpidrs[i], ret);
++        }
++    }
++}
+diff --git a/osfmk/arm64/psci.h b/osfmk/arm64/psci.h
+new file mode 100644
+index 0000000..yyyyyyy
+--- /dev/null
++++ b/osfmk/arm64/psci.h
+@@ -0,0 +1,80 @@
++#ifndef _ARM64_PSCI_H_
++#define _ARM64_PSCI_H_
++
++#include <stdint.h>
++#include <stdbool.h>
++
++__BEGIN_DECLS
++
++void psci_init(void);
++bool psci_is_available(void);
++int psci_cpu_on(uint64_t mpidr, uint64_t entry_point, uint64_t context_id);
++int psci_cpu_off(void);
++int psci_cpu_suspend(uint64_t power_state, uint64_t entry_point, uint64_t context_id);
++int psci_affinity_info(uint64_t mpidr, uint64_t lowest_affinity);
++int psci_system_reset(void);
++int psci_system_off(void);
++int psci_features(uint32_t fid);
++
++/* sdmmagpie specific */
++void a80_init_secondary_cpus(void);
++
++__END_DECLS
++
++#endif /* _ARM64_PSCI_H_ */
+diff --git a/osfmk/arm64/Makefile b/osfmk/arm64/Makefile
+index xxxxxxx..yyyyyyy 100644
+--- a/osfmk/arm64/Makefile
++++ b/osfmk/arm64/Makefile
+@@ -10,6 +10,8 @@
+
+ OBJS = \
+ 	startup.o \
++	psci.o \
+ 	trap.o \
+ 	exception.o \
+ 	pte.o \
+diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
+index xxxxxxx..yyyyyyy 100644
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -500,6 +500,12 @@
+ void machine_startup(void)
+ {
++#if MACHINE_SDMMAGPIE
++    /* PSCI already initialized in arm64_start */
++#else
++    psci_init();
++#endif
++
+     /* ... rest of machine_startup ... */
+ }

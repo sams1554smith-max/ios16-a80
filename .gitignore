@@ -1,0 +1,10 @@
+exynos-usbdl/
+*.o
+*.bin
+*.elf
+*.adt
+*.tar
+*.img
+iosroot_work/
+iosroot/
+.DS_Store

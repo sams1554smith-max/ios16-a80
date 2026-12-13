@@ -1,0 +1,176 @@
+diff --git a/osfmk/arm64/ARM_MACHINES b/osfmk/arm64/ARM_MACHINES
+index xxxxxxx..yyyyyyy 100644
+--- a/osfmk/arm64/ARM_MACHINES
++++ b/osfmk/arm64/ARM_MACHINES
+@@ -1,3 +1,6 @@
++# Qualcomm sdmmagpie (Galaxy A80 SM-A805F)
++MACHINE_SDMMAGPIE     = 1
++MACHINE_SDMMAGPIE_NAME = "sdmmagpie"
++
+ MACHINE_IPHONE10_1    = 1
+ MACHINE_IPHONE10_1_NAME = "iPhone10,1"
+diff --git a/osfmk/arm64/a80.h b/osfmk/arm64/a80.h
+new file mode 100644
+index 0000000..yyyyyyy
+--- /dev/null
++++ b/osfmk/arm64/a80.h
+@@ -0,0 +1,120 @@
++/*
++ * Qualcomm sdmmagpie (Galaxy A80) hardware definitions
++ * For iOS 16 / XNU 8796
++ */
++#ifndef _ARM64_A80_H_
++#define _ARM64_A80_H_
++
++#include <arm64/arm_regs.h>
++
++/* CPU Configuration */
++#define A80_CPU_COUNT           8
++#define A80_CPU_CLUSTER_COUNT   2
++
++/* MPIDR values for each CPU */
++#define A80_CPU0_MPIDR          0x000
++#define A80_CPU1_MPIDR          0x100
++#define A80_CPU2_MPIDR          0x200
++#define A80_CPU3_MPIDR          0x300
++#define A80_CPU4_MPIDR          0x400
++#define A80_CPU5_MPIDR          0x500
++#define A80_CPU6_MPIDR          0x600
++#define A80_CPU7_MPIDR          0x700
++
++/* Memory Map */
++#define A80_PHYS_MEMORY_BASE    0x40000000
++#define A80_PHYS_MEMORY_SIZE    0x80000000  /* 2GB */
++#define A80_KERNEL_LOAD_ADDR    0x40000000
++#define A80_DTB_LOAD_ADDR       0x48000000
++
++/* GICv3 - from DTB: interrupt-controller@17a00000 */
++#define A80_GICD_BASE           0x17A00000
++#define A80_GICD_SIZE           0x10000
++#define A80_GICR_BASE           0x17A60000
++#define A80_GICR_SIZE           0x100000
++#define A80_GIC_IRQ_PPI_BASE    16
++#define A80_GIC_IRQ_SPI_BASE    32
++
++/* Timer - ARMv8 generic timer at 19.2MHz */
++#define A80_TIMER_FREQ          19200000
++#define A80_TIMER_IRQ_PHYS      30  /* PPI 30 (CNTPNSIRQ) */
++#define A80_TIMER_IRQ_VIRT      27  /* PPI 27 (CNTVIRQ) */
++#define A80_TIMER_IRQ_HYP       26  /* PPI 26 (CNTHPIRQ) */
++#define A80_TIMER_IRQ_SEC       29  /* PPI 29 (CNTPSIRQ) */
++
++/* Platform timer (QCOM) at 0x17C20000 */
++#define A80_QCOM_TIMER_BASE     0x17C20000
++#define A80_QCOM_TIMER_SIZE     0x1000
++
++/* UFS Controller - qcom,ufshc@1d84000 */
++#define A80_UFS_BASE            0x1D84000
++#define A80_UFS_SIZE            0x3000
++#define A80_UFS_ICE_BASE        0x1D90000
++#define A80_UFS_ICE_SIZE        0x8000
++#define A80_UFS_IRQ             265
++
++/* Display Controller (MDSS/SDE) - qcom,mdss_mdp@ae00000 */
++#define A80_MDP_BASE            0x0AE00000
++#define A80_MDP_SIZE            0x84208
++#define A80_MDP_VBIF_BASE       0x0AEB0000
++#define A80_MDP_VBIF_SIZE       0x2008
++#define A80_MDP_REGDM_BASE      0x0AEAC000
++#define A80_MDP_REGDM_SIZE      0x214
++#define A80_MDP_IRQ             83
++
++/* DSI Display */
++#define A80_DSI0_BASE           0x0AE90000
++#define A80_DSI0_SIZE           0x10000
++
++/* GCC (Global Clock Controller) */
++#define A80_GCC_BASE            0x00100000
++#define A80_GCC_SIZE            0x1F0000
++
++/* CPUCC (CPU Clock Controller) */
++#define A80_CPUCC_BASE          0x18321000
++#define A80_CPUCC_SIZE          0x1400
++
++/* DISPCC (Display Clock Controller) */
++#define A80_DISPCC_BASE         0x0AF00000
++#define A80_DISPCC_SIZE         0x20000
++
++/* CAMCC (Camera Clock Controller) */
++#define A80_CAMCC_BASE          0x0AD00000
++#define A80_CAMCC_SIZE          0x10000
++
++/* GPUCC (GPU Clock Controller) */
++#define A80_GPUCC_BASE          0x50900000
++#define A80_GPUCC_SIZE          0x9000
++
++/* VIDEOCC (Video Clock Controller) */
++#define A80_VIDEOCC_BASE        0x0AB00000
++#define A80_VIDEOCC_SIZE        0x10000
++
++/* SPMI / PMIC (PM6150) */
++#define A80_SPMI_BASE           0x0C440000
++#define A80_SPMI_SIZE           0x10000
++
++/* USB (DWC3) */
++#define A80_DWC3_BASE           0x0A600000
++#define A80_DWC3_SIZE           0x10000
++
++/* I2C Controllers (QUP) */
++#define A80_I2C_BASES           { 0x880000, 0x884000, 0x888000, 0x88C000, 0x890000, \
++                                   0xA80000, 0xA84000, 0xA88000, 0xA8C000, 0xA90000, 0xA94000 }
++#define A80_I2C_SIZE            0x4000
++#define A80_I2C_COUNT           11
++
++/* Touchscreen (Synaptics on I2C) */
++#define A80_TOUCH_I2C_ADDR      0x50
++#define A80_TOUCH_I2C_BUS       17  /* i2c@a8c000 (status=ok) */
++
++/* Watchdog */
++#define A80_WDT_BASE            0x17C10000
++#define A80_WDT_SIZE            0x1000
++
++/* RTC / Sleep Counter */
++#define A80_MPM2_BASE           0x0C221000
++#define A80_MPM2_SIZE           0x1000
++
++/* Restart / PSHold */
++#define A80_PSHOLD_BASE         0x0C264000
++
++/* SMEM */
++#define A80_SMEM_BASE           0x...  /* From DTB */
++
++/* Thermal Sensors */
++#define A80_TSENS0_BASE         0x0C222000
++#define A80_TSENS1_BASE         0x0C223000
++
++/* UART Console (BLSP1 UART2) */
++#define A80_UART_BASE           0x0A84000
++#define A80_UART_SIZE           0x1000
++
++#endif /* _ARM64_A80_H_ */
+diff --git a/osfmk/arm64/boot.h b/osfmk/arm64/boot.h
+index xxxxxxx..yyyyyyy 100644
+--- a/osfmk/arm64/boot.h
++++ b/osfmk/arm64/boot.h
+@@ -100,6 +100,10 @@
+ #define BOOT_ARGS_VERSION       3
+ #define BOOT_ARGS_MAGIC         0x424F4F54  /* "BOOT" */
+
++#define BOOT_ARGS_MACHINE_SDMMAGPIE  100
++#define BOOT_ARGS_MACHINE_NAME_SDMMAGPIE "sdmmagpie"
++
+ #define BOOT_ARGS_MACHINE_IPHONE10_1  1
+ #define BOOT_ARGS_MACHINE_NAME_IPHONE10_1 "iPhone10,1"
+diff --git a/osfmk/kern/machine.h b/osfmk/kern/machine.h
+index xxxxxxx..yyyyyyy 100644
+--- a/osfmk/kern/machine.h
++++ b/osfmk/kern/machine.h
+@@ -50,6 +50,9 @@
+ #define MACHINE_IPHONE10_1    1
+ #define MACHINE_IPHONE10_1_NAME "iPhone10,1"
+
++#define MACHINE_SDMMAGPIE    100
++#define MACHINE_SDMMAGPIE_NAME "sdmmagpie"
++
+ extern int machine_type;
+ extern const char *machine_name;

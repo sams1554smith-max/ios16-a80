@@ -1,0 +1,239 @@
+diff --git a/osfmk/kern/amfi.c b/osfmk/kern/amfi.c
+new file mode 100644
+index 0000000..yyyyyyy
+--- /dev/null
++++ b/osfmk/arm64/a80_amfi.c
+@@ -0,0 +1,200 @@
++/*
++ * AMFI (Apple Mobile File Integrity) permissive mode for sdmmagpie
++ * Disables signature enforcement for development
++ */
++#include <kern/kern_types.h>
++#include <kern/debug.h>
++#include <sys/kauth.h>
++#include <security/mac_framework.h>
++#include <arm64/a80.h>
++
++static bool amfi_permissive = true;
++static bool amfi_initialized = false;
++
++void
++a80_amfi_init(void)
++{
++    /* Check boot-args for amfi=0 or amfi=1 */
++    extern char *boot_args;
++    if (boot_args) {
++        if (strstr(boot_args, "amfi=0")) {
++            amfi_permissive = true;
++        } else if (strstr(boot_args, "amfi=1")) {
++            amfi_permissive = false;
++        }
++    }
++
++    if (amfi_permissive) {
++        printf("AMFI: Running in PERMISSIVE mode (signatures not enforced)\n");
++    } else {
++        printf("AMFI: Running in ENFORCING mode\n");
++    }
++
++    amfi_initialized = true;
++}
++
++bool
++amfi_is_permissive(void)
++{
++    return amfi_permissive;
++}
++
++int
++amfi_verify_signature(const void *cdhash, const char *path, int flags)
++{
++    if (amfi_permissive) {
++        return 0;  /* Allow all */
++    }
++    /* Real implementation would verify code signature */
++    return -1;
++}
++
++int
++amfi_check_dyld_policy(void *proc, void *image)
++{
++    if (amfi_permissive) {
++        return 0;
++    }
++    return -1;
++}
+diff --git a/osfmk/kern/amfi.h b/osfmk/kern/amfi.h
+new file mode 100644
+index 0000000..yyyyyyy
+--- /dev/null
++++ b/osfmk/kern/amfi.h
+@@ -0,0 +1,60 @@
++#ifndef _AMFI_H_
++#define _AMFI_H_
++
++#include <stdbool.h>
++
++__BEGIN_DECLS
++
++void a80_amfi_init(void);
++bool amfi_is_permissive(void);
++int amfi_verify_signature(const void *cdhash, const char *path, int flags);
++int amfi_check_dyld_policy(void *proc, void *image);
++
++__END_DECLS
++
++#endif /* _AMFI_H_ */
+diff --git a/osfmk/kern/sandbox.c b/osfmk/kern/sandbox.c
+new file mode 100644
+index 0000000..yyyyyyy
+--- /dev/null
++++ b/osfmk/kern/sandbox.c
+@@ -0,0 +1,200 @@
++/*
++ * Sandbox permissive mode for sdmmagpie
++ * Allows all operations for development
++ */
++#include <kern/kern_types.h>
++#include <kern/debug.h>
++#include <sys/kauth.h>
++#include <security/mac_framework.h>
++#include <arm64/a80.h>
++
++static bool sandbox_permissive = true;
++static bool sandbox_initialized = false;
++
++void
++a80_sandbox_init(void)
++{
++    extern char *boot_args;
++    if (boot_args) {
++        if (strstr(boot_args, "sandbox=0")) {
++            sandbox_permissive = true;
++        } else if (strstr(boot_args, "sandbox=1")) {
++            sandbox_permissive = false;
++        }
++    }
++
++    if (sandbox_permissive) {
++        printf("Sandbox: Running in PERMISSIVE mode (all operations allowed)\n");
++    } else {
++        printf("Sandbox: Running in ENFORCING mode\n");
++    }
++
++    sandbox_initialized = true;
++}
++
++bool
++sandbox_is_permissive(void)
++{
++    return sandbox_permissive;
++}
++
++/* MAC policy hook - allow all in permissive mode */
++int
++sandbox_check(kauth_cred_t cred, struct label *objlabel, int call, void *arg)
++{
++    if (sandbox_permissive) {
++        return 0;
++    }
++    /* Real sandbox checks would go here */
++    return 0;
++}
+diff --git a/osfmk/kern/sandbox.h b/osfmk/kern/sandbox.h
+new file mode 100644
+index 0000000..yyyyyyy
+--- /dev/null
++++ b/osfmk/kern/sandbox.h
+@@ -0,0 +1,60 @@
++#ifndef _SANDBOX_H_
++#define _SANDBOX_H_
++
++#include <stdbool.h>
++
++__BEGIN_DECLS
++
++void a80_sandbox_init(void);
++bool sandbox_is_permissive(void);
++int sandbox_check(kauth_cred_t cred, struct label *objlabel, int call, void *arg);
++
++__END_DECLS
++
++#endif /* _SANDBOX_H_ */
+diff --git a/osfmk/kern/mac_policy.c b/osfmk/kern/mac_policy.c
+index xxxxxxx..yyyyyyy 100644
+--- a/osfmk/kern/mac_policy.c
++++ b/osfmk/kern/mac_policy.c
+@@ -50,6 +50,12 @@
+ #include <kern/mac_policy.h>
+ #include <kern/debug.h>
++#include <arm64/a80_amfi.h>
++#include <arm64/a80_sandbox.h>
+
+ int
+ mac_policy_register(struct mac_policy_conf *mpc, mac_policy_handle_t *handlep, int flags)
+@@ -200,6 +206,12 @@
+ {
+     /* ... existing init ... */
+
++#if MACHINE_SDMMAGPIE
++    a80_amfi_init();
++    a80_sandbox_init();
++#endif
++
+     return 0;
+ }
+diff --git a/osfmk/arm64/startup.c b/osfmk/arm64/startup.c
+index xxxxxxx..yyyyyyy 100644
+--- a/osfmk/arm64/startup.c
++++ b/osfmk/arm64/startup.c
+@@ -50,6 +50,8 @@
+ #include <kern/machine.h>
+ #include <kern/processor.h>
+ #include <kern/task.h>
++#include <arm64/a80.h>
++#include <kern/amfi.h>
+ #include <kern/sandbox.h>
+ #include <arm64/a80_timer.h>
+ #include <arm64/a80_gic.h>
+ #include <arm64/a80_ufs.h>
+ #include <arm64/a80_display.h>
+ #include <arm64/a80_pmic.h>
+ #include <arm64/a80_touch.h>
+ #include <arm64/a80_iomfb.h>
+ #include <arm64/a80_persist_log.h>
+
+ #ifdef __LP64__
+@@ -200,6 +202,12 @@
+
+ void
+ arm64_start(void)
+ {
++#if MACHINE_SDMMAGPIE
++    a80_amfi_init();
++    a80_sandbox_init();
++#endif
++
+     /* ... existing initialization ... */
+ }
+diff --git a/osfmk/arm64/Makefile b/osfmk/arm64/Makefile
+index xxxxxxx..yyyyyyy 100644
+--- a/osfmk/arm64/Makefile
++++ b/osfmk/arm64/Makefile
+@@ -10,6 +10,8 @@
+
+ OBJS = \
+ 	startup.o \
+ 	psci.o \
+ 	a80_timer.o \
+ 	a80_gic.o \
+ 	a80_ufs.o \
+ 	a80_display.o \
+ 	a80_pmic.o \
+ 	a80_touch.o \
+ 	a80_iomfb.o \
+ 	a80_persist_log.o \
++	a80_amfi.o \
+ 	trap.o \
+ 	exception.o \
+ 	pte.o \

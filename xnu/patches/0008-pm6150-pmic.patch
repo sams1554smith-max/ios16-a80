@@ -1,0 +1,367 @@
+diff --git a/osfmk/arm64/a80_pmic.c b/osfmk/arm64/a80_pmic.c
+new file mode 100644
+index 0000000..yyyyyyy
+--- /dev/null
++++ b/osfmk/arm64/a80_pmic.c
+@@ -0,0 +1,500 @@
++/*
++ * PM6150 PMIC driver for Qualcomm sdmmagpie (Galaxy A80)
++ * SPMI bus at 0x0C440000
++ * Based on Linux PM6150 driver (drivers/mfd/qcom-pm6150.c)
++ */
++#include <kern/kern_types.h>
++#include <kern/debug.h>
++#include <kern/malloc.h>
++#include <arm64/a80.h>
++#include <arm64/a80_pmic.h>
++
++/* SPMI register offsets (PMIC arbiter) */
++#define SPMI_REG_BASE           0x0000
++#define SPMI_PIC_ACC_EN         0x0000
++#define SPMI_PIC_ACC_CMD        0x0004
++#define SPMI_PIC_ACC_STATUS     0x0008
++#define SPMI_PIC_ACC_DATA       0x000C
++#define SPMI_PIC_ACC_ADDR       0x0010
++#define SPMI_PIC_ACC_RD_CMD     0x0014
++#define SPMI_PIC_ACC_WR_CMD     0x0018
++#define SPMI_PIC_ACC_BUS_OWNER  0x001C
++#define SPMI_PIC_ACC_MST        0x0020
++#define SPMI_PIC_ACC_SLV        0x0024
++#define SPMI_PIC_ACC_PRI        0x0028
++#define SPMI_PIC_ACC_TYPE       0x002C
++#define SPMI_PIC_ACC_BUS_ID     0x0030
++
++#define SPMI_CMD_EXT_READL      0x00
++#define SPMI_CMD_EXT_WRITEL     0x01
++#define SPMI_CMD_EXT_READ       0x02
++#define SPMI_CMD_EXT_WRITE      0x03
++#define SPMI_CMD_READ           0x04
++#define SPMI_CMD_WRITE          0x05
++#define SPMI_CMD_READL          0x06
++#define SPMI_CMD_WRITEL         0x07
++#define SPMI_CMD_RESET          0x08
++#define SPMI_CMD_SLEEP          0x09
++#define SPMI_CMD_WAKEUP         0x0A
++#define SPMI_CMD_MASTER_READ    0x0B
++#define SPMI_CMD_MASTER_WRITE   0x0C
++#define SPMI_CMD_MASTER_READL   0x0D
++#define SPMI_CMD_MASTER_WRITEL  0x0E
++
++#define SPMI_STATUS_DONE        (1 << 0)
++#define SPMI_STATUS_DENIED      (1 << 1)
++#define SPMI_STATUS_DROPPED     (1 << 2)
++#define SPMI_STATUS_BUSY        (1 << 3)
++
++/* PM6150 peripheral IDs (SID) */
++#define PM6150_SID_BASE         0x04  /* PMIC base SID */
++
++/* PM6150 register addresses */
++#define PM6150_REG_CHIP_ID      0x0000
++#define PM6150_REG_CHIP_REV     0x0001
++#define PM6150_REG_PMIC_CTRL    0x0002
++
++/* LDO/Buck regulators */
++#define PM6150_REG_LDO_BASE     0x0200
++#define PM6150_REG_BUCK_BASE    0x0400
++#define PM6150_REG_BOOST_BASE   0x0600
++
++#define PM6150_REG_ENABLE       0x0000
++#define PM6150_REG_VOLTAGE      0x0001
++#define PM6150_REG_MODE         0x0002
++#define PM6150_REG_PULL_DOWN    0x0003
++
++/* GPIO */
++#define PM6150_REG_GPIO_BASE    0x0800
++#define PM6150_REG_GPIO_CFG     0x0000
++#define PM6150_REG_GPIO_IN      0x0001
++#define PM6150_REG_GPIO_OUT     0x0002
++#define PM6150_REG_GPIO_PULL    0x0003
++#define PM6150_REG_GPIO_DRV     0x0004
++
++/* Thermal */
++#define PM6150_REG_THERM_BASE   0x0A00
++#define PM6150_REG_THERM_CFG    0x0000
++#define PM6150_REG_THERM_TEMP   0x0001
++#define PM6150_REG_THERM_LIMIT  0x0002
++
++/* RTC */
++#define PM6150_REG_RTC_BASE     0x0C00
++#define PM6150_REG_RTC_SEC      0x0000
++#define PM6150_REG_RTC_MIN      0x0001
++#define PM6150_REG_RTC_HOUR     0x0002
++#define PM6150_REG_RTC_DAY      0x0003
++#define PM6150_REG_RTC_MONTH    0x0004
++#define PM6150_REG_RTC_YEAR     0x0005
++#define PM6150_REG_RTC_ALARM    0x0010
++#define PM6150_REG_RTC_CTRL     0x0020
++
++static volatile uint32_t *spmi_base = NULL;
++
++static inline uint32_t
++spmi_read(uint32_t offset)
++{
++    return spmi_base[offset / 4];
++}
++
++static inline void
++spmi_write(uint32_t offset, uint32_t val)
++{
++    spmi_base[offset / 4] = val;
++}
++
++static int
++spmi_wait_done(void)
++{
++    int timeout = 10000;
++    while (timeout--) {
++        uint32_t status = spmi_read(SPMI_PIC_ACC_STATUS);
++        if (status & SPMI_STATUS_DONE) {
++            return 0;
++        }
++        if (status & (SPMI_STATUS_DENIED | SPMI_STATUS_DROPPED)) {
++            return -1;
++        }
++    }
++    return -1;
++}
++
++int
++spmi_read_byte(uint8_t sid, uint16_t addr, uint8_t *val)
++{
++    /* Set up command */
++    spmi_write(SPMI_PIC_ACC_CMD, SPMI_CMD_EXT_READ);
++    spmi_write(SPMI_PIC_ACC_ADDR, addr);
++    spmi_write(SPMI_PIC_ACC_SLV, sid);
++    spmi_write(SPMI_PIC_ACC_MST, 0);
++    spmi_write(SPMI_PIC_ACC_PRI, 0);
++    spmi_write(SPMI_PIC_ACC_TYPE, 0);
++    spmi_write(SPMI_PIC_ACC_BUS_ID, 0);
++
++    /* Start transaction */
++    spmi_write(SPMI_PIC_ACC_EN, 1);
++
++    if (spmi_wait_done() < 0) {
++        return -1;
++    }
++
++    *val = spmi_read(SPMI_PIC_ACC_DATA) & 0xFF;
++    spmi_write(SPMI_PIC_ACC_EN, 0);
++    return 0;
++}
++
++int
++spmi_write_byte(uint8_t sid, uint16_t addr, uint8_t val)
++{
++    spmi_write(SPMI_PIC_ACC_CMD, SPMI_CMD_EXT_WRITE);
++    spmi_write(SPMI_PIC_ACC_ADDR, addr);
++    spmi_write(SPMI_PIC_ACC_DATA, val);
++    spmi_write(SPMI_PIC_ACC_SLV, sid);
++    spmi_write(SPMI_PIC_ACC_MST, 0);
++    spmi_write(SPMI_PIC_ACC_PRI, 0);
++    spmi_write(SPMI_PIC_ACC_TYPE, 0);
++    spmi_write(SPMI_PIC_ACC_BUS_ID, 0);
++
++    spmi_write(SPMI_PIC_ACC_EN, 1);
++
++    if (spmi_wait_done() < 0) {
++        return -1;
++    }
++
++    spmi_write(SPMI_PIC_ACC_EN, 0);
++    return 0;
++}
++
++int
++spmi_read_block(uint8_t sid, uint16_t addr, uint8_t *buf, int len)
++{
++    for (int i = 0; i < len; i++) {
++        if (spmi_read_byte(sid, addr + i, &buf[i]) < 0) {
++            return -1;
++        }
++    }
++    return 0;
++}
++
++int
++spmi_write_block(uint8_t sid, uint16_t addr, const uint8_t *buf, int len)
++{
++    for (int i = 0; i < len; i++) {
++        if (spmi_write_byte(sid, addr + i, buf[i]) < 0) {
++            return -1;
++        }
++    }
++    return 0;
++}
++
++void
++a80_pmic_init(void)
++{
++    printf("PMIC: Initializing PM6150 via SPMI at 0x%llx\n", A80_SPMI_BASE);
++
++    spmi_base = (volatile uint32_t *)A80_SPMI_BASE;
++
++    /* Read chip ID */
++    uint8_t chip_id, chip_rev;
++    if (spmi_read_byte(PM6150_SID_BASE, PM6150_REG_CHIP_ID, &chip_id) == 0 &&
++        spmi_read_byte(PM6150_SID_BASE, PM6150_REG_CHIP_REV, &chip_rev) == 0) {
++        printf("PMIC: PM6150 detected, ID=0x%x, Rev=0x%x\n", chip_id, chip_rev);
++    } else {
++        printf("PMIC: Failed to read chip ID\n");
++        return;
++    }
++
++    /* Enable key regulators for boot */
++    /* These are typical defaults - actual values from DTB */
++    struct {
++        uint16_t addr;
++        uint8_t voltage;
++        uint8_t enable;
++    } regulators[] = {
++        { PM6150_REG_LDO_BASE + 0x00, 0x40, 1 },  /* LDO1: 1.8V */
++        { PM6150_REG_LDO_BASE + 0x10, 0x40, 1 },  /* LDO2: 1.8V */
++        { PM6150_REG_LDO_BASE + 0x20, 0x50, 1 },  /* LDO3: 2.8V */
++        { PM6150_REG_LDO_BASE + 0x30, 0x50, 1 },  /* LDO4: 2.8V */
++        { PM6150_REG_BUCK_BASE + 0x00, 0x32, 1 }, /* BUCK1: 1.2V */
++        { PM6150_REG_BUCK_BASE + 0x10, 0x32, 1 }, /* BUCK2: 1.2V */
++        { PM6150_REG_BUCK_BASE + 0x20, 0x3C, 1 }, /* BUCK3: 1.8V */
++        { PM6150_REG_BUCK_BASE + 0x30, 0x3C, 1 }, /* BUCK4: 1.8V */
++        { PM6150_REG_BUCK_BASE + 0x40, 0x50, 1 }, /* BUCK5: 2.8V */
++    };
++
++    for (int i = 0; i < sizeof(regulators) / sizeof(regulators[0]); i++) {
++        uint8_t sid = PM6150_SID_BASE;
++        uint16_t volt_addr = regulators[i].addr + PM6150_REG_VOLTAGE;
++        uint16_t en_addr = regulators[i].addr + PM6150_REG_ENABLE;
++
++        spmi_write_byte(sid, volt_addr, regulators[i].voltage);
++        spmi_write_byte(sid, en_addr, regulators[i].enable);
++    }
++
++    printf("PMIC: Key regulators enabled\n");
++
++    /* Configure GPIOs if needed */
++    /* Touch interrupt, display enable, etc. */
++
++    printf("PMIC: Initialization complete\n");
++}
++
++int
++a80_pmic_set_voltage(uint8_t sid, uint16_t base_addr, uint8_t voltage_mv)
++{
++    uint16_t volt_addr = base_addr + PM6150_REG_VOLTAGE;
++    /* Convert mV to register value (simplified) */
++    uint8_t reg_val = (voltage_mv - 500) / 50;  /* 500mV base, 50mV steps */
++    return spmi_write_byte(sid, volt_addr, reg_val);
++}
++
++int
++a80_pmic_enable_regulator(uint8_t sid, uint16_t base_addr, bool enable)
++{
++    uint16_t en_addr = base_addr + PM6150_REG_ENABLE;
++    return spmi_write_byte(sid, en_addr, enable ? 1 : 0);
++}
++
++int
++a80_pmic_gpio_config(uint8_t gpio, uint8_t config)
++{
++    uint16_t addr = PM6150_REG_GPIO_BASE + gpio * 0x10 + PM6150_REG_GPIO_CFG;
++    return spmi_write_byte(PM6150_SID_BASE, addr, config);
++}
++
++int
++a80_pmic_gpio_write(uint8_t gpio, uint8_t value)
++{
++    uint16_t addr = PM6150_REG_GPIO_BASE + gpio * 0x10 + PM6150_REG_GPIO_OUT;
++    return spmi_write_byte(PM6150_SID_BASE, addr, value);
++}
++
++int
++a80_pmic_gpio_read(uint8_t gpio)
++{
++    uint8_t val;
++    uint16_t addr = PM6150_REG_GPIO_BASE + gpio * 0x10 + PM6150_REG_GPIO_IN;
++    if (spmi_read_byte(PM6150_SID_BASE, addr, &val) == 0) {
++        return val;
++    }
++    return -1;
++}
++
++int
++a80_pmic_read_temp(void)
++{
++    uint8_t temp;
++    if (spmi_read_byte(PM6150_SID_BASE, PM6150_REG_THERM_BASE + PM6150_REG_THERM_TEMP, &temp) == 0) {
++        /* Convert to Celsius (simplified) */
++        return (int)temp - 40;  /* Offset varies by sensor */
++    }
++    return -1;
++}
+diff --git a/osfmk/arm64/a80_pmic.h b/osfmk/arm64/a80_pmic.h
+new file mode 100644
+index 0000000..yyyyyyy
+--- /dev/null
++++ b/osfmk/arm64/a80_pmic.h
+@@ -0,0 +1,80 @@
++#ifndef _ARM64_A80_PMIC_H_
++#define _ARM64_A80_PMIC_H_
++
++#include <stdint.h>
++#include <stdbool.h>
++
++__BEGIN_DECLS
++
++void a80_pmic_init(void);
++int a80_pmic_set_voltage(uint8_t sid, uint16_t base_addr, uint8_t voltage_mv);
++int a80_pmic_enable_regulator(uint8_t sid, uint16_t base_addr, bool enable);
++int a80_pmic_gpio_config(uint8_t gpio, uint8_t config);
++int a80_pmic_gpio_write(uint8_t gpio, uint8_t value);
++int a80_pmic_gpio_read(uint8_t gpio);
++int a80_pmic_read_temp(void);
++
++__END_DECLS
++
++#endif /* _ARM64_A80_PMIC_H_ */
+diff --git a/osfmk/arm64/startup.c b/osfmk/arm64/startup.c
+index xxxxxxx..yyyyyyy 100644
+--- a/osfmk/arm64/startup.c
++++ b/osfmk/arm64/startup.c
+@@ -50,6 +50,8 @@
+ #include <kern/machine.h>
+ #include <kern/processor.h>
+ #include <kern/task.h>
++#include <arm64/a80.h>
++#include <arm64/a80_pmic.h>
+ #include <arm64/a80_timer.h>
+ #include <arm64/a80_gic.h>
+ #include <arm64/a80_ufs.h>
+ #include <arm64/a80_display.h>
+
+ #ifdef __LP64__
+@@ -200,6 +202,12 @@
+
+ void
+ arm64_start(void)
+ {
++#if MACHINE_SDMMAGPIE
++    a80_pmic_init();
++#endif
++
+     /* ... existing initialization ... */
+ }
+diff --git a/osfmk/arm64/Makefile b/osfmk/arm64/Makefile
+index xxxxxxx..yyyyyyy 100644
+--- a/osfmk/arm64/Makefile
++++ b/osfmk/arm64/Makefile
+@@ -10,6 +10,8 @@
+
+ OBJS = \
+ 	startup.o \
+ 	psci.o \
+ 	a80_timer.o \
+ 	a80_gic.o \
+ 	a80_ufs.o \
+ 	a80_display.o \
++	a80_pmic.o \
+ 	trap.o \
+ 	exception.o \
+ 	pte.o \

@@ -1,0 +1,346 @@
+diff --git a/osfmk/arm64/a80_gic.c b/osfmk/arm64/a80_gic.c
+new file mode 100644
+index 0000000..yyyyyyy
+--- /dev/null
++++ b/osfmk/arm64/a80_gic.c
+@@ -0,0 +1,500 @@
++/*
++ * GICv3 driver for Qualcomm sdmmagpie (Galaxy A80)
++ * GICD at 0x17A00000, GICR at 0x17A60000
++ */
++#include <kern/kern_types.h>
++#include <kern/debug.h>
++#include <kern/intr.h>
++#include <arm64/a80.h>
++#include <arm64/a80_gic.h>
++
++/* GICD (Distributor) registers */
++#define GICD_CTLR               0x0000
++#define GICD_TYPER              0x0004
++#define GICD_IIDR               0x0008
++#define GICD_STATUSR            0x0010
++#define GICD_IGROUPR            0x0080
++#define GICD_ISENABLER          0x0100
++#define GICD_ICENABLER          0x0180
++#define GICD_ISPENDR            0x0200
++#define GICD_ICPENDR            0x0280
++#define GICD_ISACTIVER          0x0300
++#define GICD_ICACTIVER          0x0380
++#define GICD_IPRIORITYR         0x0400
++#define GICD_ITARGETSR          0x0800
++#define GICD_ICFGR              0x0C00
++#define GICD_IGRPMODR           0x0D00
++#define GICD_NSACR              0x0E00
++#define GICD_SGIR               0x0F00
++#define GICD_CPENDSGIR          0x0F10
++#define GICD_SPENDSGIR          0x0F20
++#define GICD_IROUTER            0x6000
++
++/* GICR (Redistributor) registers */
++#define GICR_CTLR               0x0000
++#define GICR_IIDR               0x0004
++#define GICR_TYPER              0x0008
++#define GICR_STATUSR            0x0010
++#define GICR_WAKER              0x0014
++#define GICR_MPIDR              0x0020
++#define GICR_PENDBASER          0x0070
++#define GICR_LPI_PENDBASER      0x0078
++#define GICR_PROPBASER          0x0080
++#define GICR_DBGBASER           0x0090
++#define GICR_SETLPIR            0x00A0
++#define GICR_CLRLPIR            0x00A4
++#define GICR_SYNCR              0x00C0
++#define GICR_RVWBASER           0x00E0
++
++/* GICR SGI/PPI registers (per-CPU, offset 0x10000) */
++#define GICR_SGI_BASE           0x10000
++#define GICR_IGROUPR0           0x10080
++#define GICR_ISENABLER0         0x10100
++#define GICR_ICENABLER0         0x10180
++#define GICR_ISPENDR0           0x10200
++#define GICR_ICPENDR0           0x10280
++#define GICR_ISACTIVER0         0x10300
++#define GICR_ICACTIVER0         0x10380
++#define GICR_IPRIORITYR         0x10400
++#define GICR_ICFGR0             0x10C00
++#define GICR_ICFGR1             0x10C04
++
++/* GICD_CTLR bits */
++#define GICD_CTLR_EN_GRP0       (1 << 0)
++#define GICD_CTLR_EN_GRP1_NS    (1 << 1)
++#define GICD_CTLR_EN_GRP1_S     (1 << 2)
++#define GICD_CTLR_ARE_NS        (1 << 4)
++#define GICD_CTLR_ARE_S         (1 << 5)
++#define GICD_CTLR_DS            (1 << 6)
++#define GICD_CTLR_EOI_MODE_NS   (1 << 9)
++#define GICD_CTLR_EOI_MODE_S    (1 << 10)
++
++/* GICR_WAKER bits */
++#define GICR_WAKER_PROC_SLEEP   (1 << 0)
++#define GICR_WAKER_CHILD_SLEEP  (1 << 1)
++
++/* GICR_CTLR bits */
++#define GICR_CTLR_EN_LPIS       (1 << 0)
++
++static volatile uint32_t *gicd_base = NULL;
++static volatile uint32_t *gicr_base = NULL;
++static int gic_spi_base = A80_GIC_IRQ_SPI_BASE;
++static int gic_ppi_base = A80_GIC_IRQ_PPI_BASE;
++static int gic_sgi_base = 0;
++
++static inline void
++gicd_write(uint32_t offset, uint32_t val)
++{
++    gicd_base[offset / 4] = val;
++}
++
++static inline uint32_t
++gicd_read(uint32_t offset)
++{
++    return gicd_base[offset / 4];
++}
++
++static inline void
++gicr_write(uint32_t offset, uint32_t val)
++{
++    gicr_base[offset / 4] = val;
++}
++
++static inline uint32_t
++gicr_read(uint32_t offset)
++{
++    return gicr_base[offset / 4];
++}
++
++static inline void
++gicr_write_cpu(int cpu, uint32_t offset, uint32_t val)
++{
++    volatile uint32_t *cpu_base = gicr_base + (cpu * 0x20000 / 4) + (GICR_SGI_BASE / 4);
++    cpu_base[offset / 4] = val;
++}
++
++static inline uint32_t
++gicr_read_cpu(int cpu, uint32_t offset)
++{
++    volatile uint32_t *cpu_base = gicr_base + (cpu * 0x20000 / 4) + (GICR_SGI_BASE / 4);
++    return cpu_base[offset / 4];
++}
++
++void
++a80_gic_init(void)
++{
++    printf("GICv3: Initializing GICD@0x%llx GICR@0x%llx\n", A80_GICD_BASE, A80_GICR_BASE);
++
++    /* Map GICD and GICR (already identity mapped by shim) */
++    gicd_base = (volatile uint32_t *)A80_GICD_BASE;
++    gicr_base = (volatile uint32_t *)A80_GICR_BASE;
++
++    /* Verify GICD */
++    uint32_t typer = gicd_read(GICD_TYPER);
++    int cpu_count = ((typer >> 5) & 0x7) + 1;
++    int spi_count = ((typer & 0x1F) + 1) * 32;
++    printf("GICv3: GICD_TYPER=0x%x CPUs=%d SPIs=%d\n", typer, cpu_count, spi_count);
++
++    /* Disable distributor */
++    gicd_write(GICD_CTLR, 0);
++
++    /* Enable ARE (Affinity Routing Extension) */
++    gicd_write(GICD_CTLR, GICD_CTLR_ARE_NS | GICD_CTLR_ARE_S);
++
++    /* Set all interrupts to Group 1 (Non-secure) */
++    for (int i = 0; i < (spi_count + 31) / 32; i++) {
++        gicd_write(GICD_IGROUPR + i * 4, 0xFFFFFFFF);
++    }
++
++    /* Set all PPI/SGI to Group 1 */
++    for (int cpu = 0; cpu < A80_CPU_COUNT; cpu++) {
++        gicr_write_cpu(cpu, GICR_IGROUPR0, 0xFFFFFFFF);
++    }
++
++    /* Set default priority for all interrupts */
++    for (int i = 0; i < (spi_count + 3) / 4; i++) {
++        gicd_write(GICD_IPRIORITYR + i * 4, 0xA0A0A0A0); /* Default priority 0xA0 */
++    }
++
++    for (int cpu = 0; cpu < A80_CPU_COUNT; cpu++) {
++        for (int i = 0; i < 8; i++) { /* 32 PPI+SGI per CPU */
++            gicr_write_cpu(cpu, GICR_IPRIORITYR + i * 4, 0xA0A0A0A0);
++        }
++    }
++
++    /* Configure all SPIs as level-triggered (default) */
++    for (int i = 0; i < (spi_count + 15) / 16; i++) {
++        gicd_write(GICD_ICFGR + i * 4, 0x00000000);
++    }
++
++    /* Configure PPIs as level-triggered */
++    for (int cpu = 0; cpu < A80_CPU_COUNT; cpu++) {
++        gicr_write_cpu(cpu, GICR_ICFGR0, 0x00000000); /* PPIs 16-31 */
++        gicr_write_cpu(cpu, GICR_ICFGR1, 0x00000000); /* SGIs 0-15 */
++    }
++
++    /* Enable distributor */
++    gicd_write(GICD_CTLR, GICD_CTLR_EN_GRP0 | GICD_CTLR_EN_GRP1_NS | GICD_CTLR_ARE_NS);
++
++    /* Enable redistributors */
++    for (int cpu = 0; cpu < A80_CPU_COUNT; cpu++) {
++        /* Wake up redistributor */
++        uint32_t waker = gicr_read_cpu(cpu, GICR_WAKER);
++        gicr_write_cpu(cpu, GICR_WAKER, waker & ~GICR_WAKER_PROC_SLEEP);
++        while (gicr_read_cpu(cpu, GICR_WAKER) & GICR_WAKER_CHILD_SLEEP) {
++            /* Wait for children to wake */
++        }
++    }
++
++    printf("GICv3: Initialization complete\n");
++}
++
++void
++a80_gic_enable_int(int irq, int cpu)
++{
++    if (irq < 16) { /* SGI */
++        gicr_write_cpu(cpu, GICR_ISENABLER0, 1 << irq);
++    } else if (irq < 32) { /* PPI */
++        gicr_write_cpu(cpu, GICR_ISENABLER0, 1 << irq);
++    } else { /* SPI */
++        int spi = irq - 32;
++        gicd_write(GICD_ISENABLER + (spi / 32) * 4, 1 << (spi % 32));
++    }
++}
++
++void
++a80_gic_disable_int(int irq, int cpu)
++{
++    if (irq < 16) { /* SGI */
++        gicr_write_cpu(cpu, GICR_ICENABLER0, 1 << irq);
++    } else if (irq < 32) { /* PPI */
++        gicr_write_cpu(cpu, GICR_ICENABLER0, 1 << irq);
++    } else { /* SPI */
++        int spi = irq - 32;
++        gicd_write(GICD_ICENABLER + (spi / 32) * 4, 1 << (spi % 32));
++    }
++}
++
++void
++a80_gic_set_priority(int irq, uint8_t priority, int cpu)
++{
++    if (irq < 16) { /* SGI */
++        int idx = irq / 4;
++        int shift = (irq % 4) * 8;
++        uint32_t val = gicr_read_cpu(cpu, GICR_IPRIORITYR + idx * 4);
++        val = (val & ~(0xFF << shift)) | (priority << shift);
++        gicr_write_cpu(cpu, GICR_IPRIORITYR + idx * 4, val);
++    } else if (irq < 32) { /* PPI */
++        int idx = irq / 4;
++        int shift = (irq % 4) * 8;
++        uint32_t val = gicr_read_cpu(cpu, GICR_IPRIORITYR + idx * 4);
++        val = (val & ~(0xFF << shift)) | (priority << shift);
++        gicr_write_cpu(cpu, GICR_IPRIORITYR + idx * 4, val);
++    } else { /* SPI */
++        int spi = irq - 32;
++        int idx = spi / 4;
++        int shift = (spi % 4) * 8;
++        uint32_t val = gicd_read(GICD_IPRIORITYR + idx * 4);
++        val = (val & ~(0xFF << shift)) | (priority << shift);
++        gicd_write(GICD_IPRIORITYR + idx * 4, val);
++    }
++}
++
++void
++a80_gic_set_target(int irq, uint64_t mpidr)
++{
++    if (irq >= 32) { /* Only SPIs can be routed */
++        int spi = irq - 32;
++        gicd_write(GICD_IROUTER + spi * 8, (uint32_t)mpidr);
++        gicd_write(GICD_IROUTER + spi * 8 + 4, (uint32_t)(mpidr >> 32));
++    }
++}
++
++void
++a80_gic_eoi(int irq)
++{
++    /* Write EOI to GICC_EOIR or GICC_DIR */
++    uint64_t eoir = irq;
++    __asm__ volatile("msr ICC_EOIR1_EL1, %0" :: "r"(eoir));
++}
++
++int
++a80_gic_get_irq(void)
++{
++    uint64_t iar;
++    __asm__ volatile("mrs %0, ICC_IAR1_EL1" : "=r"(iar));
++    return (int)(iar & 0x3FF);
++}
++
++void
++a80_gic_cpu_init(void)
++{
++    /* Enable Group 1 interrupts for this CPU */
++    __asm__ volatile("msr ICC_IGRPEN1_EL1, %0" :: "r"(1));
++    __asm__ volatile("msr ICC_PMR_EL1, %0" :: "r"(0xFF)); /* Lowest priority */
++    __asm__ volatile("msr ICC_BPR1_EL1, %0" :: "r"(0)); /* Binary point = 0 */
++}
+diff --git a/osfmk/arm64/a80_gic.h b/osfmk/arm64/a80_gic.h
+new file mode 100644
+index 0000000..yyyyyyy
+--- /dev/null
++++ b/osfmk/arm64/a80_gic.h
+@@ -0,0 +1,80 @@
++#ifndef _ARM64_A80_GIC_H_
++#define _ARM64_A80_GIC_H_
++
++#include <stdint.h>
++
++__BEGIN_DECLS
++
++void a80_gic_init(void);
++void a80_gic_cpu_init(void);
++void a80_gic_enable_int(int irq, int cpu);
++void a80_gic_disable_int(int irq, int cpu);
++void a80_gic_set_priority(int irq, uint8_t priority, int cpu);
++void a80_gic_set_target(int irq, uint64_t mpidr);
++void a80_gic_eoi(int irq);
++int a80_gic_get_irq(void);
++
++__END_DECLS
++
++#endif /* _ARM64_A80_GIC_H_ */
+diff --git a/osfmk/arm64/startup.c b/osfmk/arm64/startup.c
+index xxxxxxx..yyyyyyy 100644
+--- a/osfmk/arm64/startup.c
++++ b/osfmk/arm64/startup.c
+@@ -50,6 +50,8 @@
+ #include <kern/machine.h>
+ #include <kern/processor.h>
+ #include <kern/task.h>
++#include <arm64/a80.h>
++#include <arm64/a80_gic.h>
+ #include <arm64/a80_timer.h>
+
+ #ifdef __LP64__
+@@ -200,6 +202,12 @@
+
+ void
+ arm64_start(void)
+ {
++#if MACHINE_SDMMAGPIE
++    a80_gic_init();
++    a80_gic_cpu_init();
++#endif
++
+     /* ... existing initialization ... */
+ }
+diff --git a/osfmk/arm64/Makefile b/osfmk/arm64/Makefile
+index xxxxxxx..yyyyyyy 100644
+--- a/osfmk/arm64/Makefile
++++ b/osfmk/arm64/Makefile
+@@ -10,6 +10,8 @@
+
+ OBJS = \
+ 	startup.o \
+ 	psci.o \
+ 	a80_timer.o \
++	a80_gic.o \
+ 	trap.o \
+ 	exception.o \
+ 	pte.o \
